@@ -94,7 +94,7 @@ pi remove npm:pi-antigravity-bridge
 
 ### 常用配置项说明
 
-- `toolMode`：默认工具模式，可选 `"hybrid"`（默认）、`"agy-tools"`、`"pi-tools"`。
+- `toolMode`：默认工具模式，可选 `"hybrid"`（默认）、`"agy-tools"`、`"pi-tools"`；各模式对应的配额费率路径详见 [配额说明](#配额说明)。
 - `bridgePiMcp` / `bridgePiSkills` / `bridgePiAgentsMd`：设为 `"auto"` 时，在 `pi-tools` 模式下默认开启，在 `agy-tools` 与 `hybrid` 模式下默认关闭；设为 `true` 或 `false` 时在所有模式下强制生效。
 - `shareAgySkillsToPi`：设为 `true` 时，将 `~/.gemini/config/skills` 与项目 `.agents/skills` 中的技能同步提供给 Pi。
 - `agyExecutionMode`：控制 Antigravity 原生工具权限行为，可选 `"default"`（按规则询问）、`"accept-edits"`（自动批准工作区文件修改）、`"plan"`（先规划后执行）。
@@ -106,10 +106,15 @@ pi remove npm:pi-antigravity-bridge
 |---|---|
 | `PI_AGY_BIN` | 指定 `agy` 可执行文件的完整路径 |
 | `PI_AGY_GEMINI_DIR` | 指定自定义 Gemini 数据目录（默认 `~/.gemini`） |
-| `PI_AGY_TOOL_MODE` | 覆盖启动默认工具模式（`pi-tools`、`agy-tools`、`hybrid`） |
+| `PI_AGY_TOOL_MODE` | 覆盖启动默认工具模式（`hybrid`、`agy-tools`、`pi-tools`） |
 | `PI_AGY_BRIDGE_MCP` | 覆盖 `bridgePiMcp`（`true`、`false`、`auto`） |
 | `PI_AGY_BRIDGE_SKILLS` | 覆盖 `bridgePiSkills`（`true`、`false`、`auto`） |
 | `PI_AGY_BRIDGE_AGENTS_MD` | 覆盖 `bridgePiAgentsMd`（`true`、`false`、`auto`） |
+
+## 配额说明
+
+- Antigravity CLI 对默认 Agent 与自定义 Agent 适用不同的配额费率：默认 `hybrid` 模式与 `agy-tools` 模式默认运行 Antigravity 默认 Agent（标准费率）；`pi-tools` 模式依赖自定义 Agent，适用自定义 Agent 配额费率。
+- 各模式与桥接开关对配额路径的影响及配置建议，详见 [Antigravity CLI 配额行为调查报告](./docs/QUOTA-INVESTIGATION.md)。
 
 ## 账号与隐私说明
 
