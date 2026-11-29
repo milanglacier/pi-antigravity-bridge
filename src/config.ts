@@ -62,9 +62,9 @@ export interface EffectiveBridgeFlags {
 	agyInheritMcp: boolean;
 }
 
-/** 默认公开配置（默认启用 pi-tools 纯净模式，提供一致的 Pi 原生工具体验） */
+/** 默认公开配置（默认启用 hybrid 混合模式，由 AGY 原生执行基础工具并保留 Pi 专属扩展工具） */
 export const DEFAULT_BRIDGE_CONFIG: Readonly<BridgeConfig> = {
-	toolMode: "pi-tools",
+	toolMode: "hybrid",
 	bridgePiMcp: "auto",
 	bridgePiSkills: "auto",
 	bridgePiAgentsMd: "auto",

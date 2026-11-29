@@ -7,7 +7,15 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SystemMessage, Tool } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	createReadToolDefinition,
+	initTheme,
+	keyHint,
+	keyText,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type Theme,
+} from "@earendil-works/pi-coding-agent";
 import { buildAgySpawnSpec, resolveAgyBinary } from "../src/acp/binary-resolver.ts";
 import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
 import {
@@ -24,6 +32,7 @@ import { validateToolArguments } from "../src/mcp/schema-validator.ts";
 import { buildInlineStdioShimCommand } from "../src/mcp/stdio-shim.ts";
 import { prepareCustomizationMount } from "../src/session/customization-mounter.ts";
 import { AgyTurnMirrorBroker, classifyAgyToolCall } from "../src/tools/agy-mirror-tools.ts";
+import { getMirrorToolRenderers } from "../src/tools/agy-renderers.ts";
 import { ToolActivationController } from "../src/ui/commands.ts";
 
 describe("MCP 工具参数 JSON Schema 预校验", () => {
@@ -1106,5 +1115,123 @@ describe("官方原生 Plugin 生态挂载、纯净模式上下文与零系统�
 		} finally {
 			await bridge.dispose();
 		}
+	});
+
+	it("read_file 归类为 agy_read 并完全模拟 Pi 原生 read 渲染（折叠单行无多行正文、展开/报错按原生展示）", () => {
+		initTheme();
+		const cwd = path.resolve(os.tmpdir(), "pi-agy-read-render-workspace");
+		const absFile = path.join(cwd, "src", "demo.ts");
+		const classified = classifyAgyToolCall({
+			name: "read_file",
+			title: "File src/demo.ts",
+			args: { Path: absFile, StartLine: 10, EndLine: 24 },
+		});
+		assert.equal(classified.mirrorToolName, "agy_read");
+		assert.equal(classified.arguments.path, absFile);
+		assert.equal(classified.arguments.line, 10);
+		assert.equal(classified.arguments.limit, 15);
+
+		const plainTheme = {
+			fg: (_color: string, text: string) => text,
+			bg: (_color: string, text: string) => text,
+			bold: (text: string) => text,
+		} as unknown as Theme;
+
+		const makeCtx = (args: unknown, overrides: Record<string, unknown> = {}) =>
+			({
+				args,
+				toolCallId: "tc-read-1",
+				invalidate: () => {},
+				lastComponent: undefined,
+				state: {},
+				cwd,
+				executionStarted: true,
+				argsComplete: true,
+				isPartial: false,
+				expanded: false,
+				showImages: false,
+				isError: false,
+				durationMs: 250,
+				outputPad: 1,
+				keyText,
+				keyHint,
+				...overrides,
+			}) as never;
+
+		const agyReadRenderers = getMirrorToolRenderers("agy_read");
+		const nativeReadTool = createReadToolDefinition(cwd);
+
+		// 1. 折叠态标题与 Pi 原生 read 一致（相对路径 + :10-24，单行无额外耗时后缀）
+		const agyCallLines = agyReadRenderers
+			.renderCall!(classified.arguments, plainTheme, makeCtx(classified.arguments))
+			.render(120);
+		const nativeCallLines = nativeReadTool
+			.renderCall!(
+				{ path: path.join("src", "demo.ts"), offset: 10, limit: 15 },
+				plainTheme,
+				makeCtx({ path: path.join("src", "demo.ts"), offset: 10, limit: 15 }),
+			)
+			.render(120);
+		assert.equal(agyCallLines.length, 1);
+		assert.deepEqual(agyCallLines, nativeCallLines);
+
+		// 2. 折叠态结果（无论完成还是运行中 isPartial）返回空文本（0 行），绝不显示多行正文预览
+		const multiLineContent = Array.from({ length: 25 }, (_, i) => `const line${i + 1} = ${i + 1};`).join("\n");
+		const readResult = {
+			content: [{ type: "text" as const, text: multiLineContent }],
+			details: { path: absFile, line: 10, limit: 15 },
+		};
+		const collapsedLines = agyReadRenderers
+			.renderResult!(readResult, { expanded: false, isPartial: false }, plainTheme, makeCtx(classified.arguments))
+			.render(120);
+		assert.deepEqual(collapsedLines, []);
+
+		const partialLines = agyReadRenderers
+			.renderResult!(
+				{ content: [], details: { path: absFile } },
+				{ expanded: false, isPartial: true },
+				plainTheme,
+				makeCtx(classified.arguments, { isPartial: true }),
+			)
+			.render(120);
+		assert.deepEqual(partialLines, []);
+
+		// 3. 展开态（expanded: true）正常输出完整文件内容，与 Pi 原生 read 一致
+		const expandedLines = agyReadRenderers
+			.renderResult!(
+				readResult,
+				{ expanded: true, isPartial: false },
+				plainTheme,
+				makeCtx(classified.arguments, { expanded: true }),
+			)
+			.render(120);
+		const nativeExpandedLines = nativeReadTool
+			.renderResult!(
+				{ content: readResult.content, details: undefined },
+				{ expanded: true, isPartial: false },
+				plainTheme,
+				makeCtx({ path: path.join("src", "demo.ts"), offset: 10, limit: 15 }, { expanded: true }),
+			)
+			.render(120);
+		assert.ok(expandedLines.length >= 25);
+		assert.deepEqual(expandedLines, nativeExpandedLines);
+
+		// 4. 报错态（isError: true）展示错误信息
+		const errorLines = agyReadRenderers
+			.renderResult!(
+				{ content: [{ type: "text", text: "ENOENT: no such file" }], details: { path: absFile } },
+				{ expanded: false, isPartial: false },
+				plainTheme,
+				makeCtx(classified.arguments, { isError: true }),
+			)
+			.render(120);
+		assert.ok(errorLines.some((l) => l.includes("ENOENT: no such file")));
+
+		// 5. 仅有 title 缺失 path 时保持单行降级展示
+		const fallbackCallLines = agyReadRenderers
+			.renderCall!({ title: "File .gitignore", kind: "read" }, plainTheme, makeCtx({ title: "File .gitignore" }))
+			.render(120);
+		assert.equal(fallbackCallLines.length, 1);
+		assert.ok(fallbackCallLines[0].includes("read File .gitignore"));
 	});
 });

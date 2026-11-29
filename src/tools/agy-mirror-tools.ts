@@ -104,13 +104,19 @@ function normalizeMirrorFilePath(rawPath: string | undefined): string | undefine
  * 将 AGY 原生 `tool_call` 事件智能归类为对应的 Pi 语义镜像工具与展示参数。
  */
 export function classifyAgyToolCall(input: {
+	name?: string;
+	args?: unknown;
 	title?: string;
 	kind?: AcpToolKind;
 	rawInput?: unknown;
 	locations?: AcpToolCallLocation[];
 	content?: AcpToolCallContentItem[];
 }): ClassifiedMirrorCall {
-	const rawObj = asRecord(input.rawInput);
+	const rawInputObj = asRecord(input.rawInput);
+	const argsObj = asRecord(input.args);
+	const rawObj =
+		rawInputObj && argsObj ? { ...argsObj, ...rawInputObj } : (rawInputObj ?? argsObj);
+	const lowerName = input.name?.trim().toLowerCase() ?? "";
 	const title = input.title?.trim() ?? "";
 	const lowerTitle = title.toLowerCase();
 	const kind = (input.kind ?? "").toLowerCase();
@@ -148,11 +154,14 @@ export function classifyAgyToolCall(input: {
 		lowerTitle.includes("subagent") ||
 		lowerTitle.includes("swarm") ||
 		lowerTitle.includes("workflow");
+	const isExplicitReadName = lowerName === "read_file" || lowerName === "view_file";
 
 	let mirrorToolName: AgyMirrorToolName = "agy_tool";
 
 	if (isExplicitSubagentTitle) {
 		mirrorToolName = "agy_subagent";
+	} else if (isExplicitReadName) {
+		mirrorToolName = "agy_read";
 	} else if (kind === "execute" || command !== undefined || lowerTitle.startsWith("run ")) {
 		mirrorToolName = "agy_bash";
 	} else if (hasDiffBlock || kind === "edit" || lowerTitle.startsWith("edit")) {
@@ -271,6 +280,8 @@ export class AgyTurnMirrorBroker {
 		agySessionId: string,
 		payload: {
 			toolCallId: string;
+			name?: string;
+			args?: unknown;
 			title?: string;
 			kind?: AcpToolKind;
 			status?: AcpToolStatus;

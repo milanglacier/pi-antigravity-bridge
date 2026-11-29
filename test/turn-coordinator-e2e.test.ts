@@ -1249,8 +1249,9 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 
 	it("从旧分支恢复时按锚点截断已继续写入的轨迹，保留原轨迹", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-advanced-anchor-"));
-		const config = {
+		const config: BridgeConfig = {
 			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "pi-tools",
 			agyBin: writeMockAgyExecutable(root, { seedTemplateDbOnNew: true }),
 			geminiDir: path.join(root, ".gemini"),
 		};

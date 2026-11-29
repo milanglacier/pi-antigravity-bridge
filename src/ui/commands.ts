@@ -198,7 +198,7 @@ export interface CommandDependencies {
 
 const SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "status", label: "status", description: "查看 Antigravity 连接、订阅等级与桥接状态" },
-	{ value: "mode", label: "mode", description: "切换工具模式 (pi-tools | agy-tools | hybrid)" },
+	{ value: "mode", label: "mode", description: "切换工具模式 (hybrid | agy-tools | pi-tools)" },
 	{ value: "bridge", label: "bridge", description: "设置 Pi MCP / Skills / AGENTS.md 桥接开关" },
 	{ value: "agent-mode", label: "agent-mode", description: "切换 AGY 原生执行模式 (default | accept-edits | plan)" },
 	{ value: "refresh", label: "refresh", description: "重新探测当前账号可用的模型与思考档位" },
@@ -222,9 +222,9 @@ function buildCompletions(prefix: string): AutocompleteItem[] | null {
 
 	if (sub === "mode" && parts.length === 2) {
 		return [
-			{ value: "mode pi-tools", label: "pi-tools", description: "通过 MCP 挂载 Pi 工具集主控模式（默认）" },
+			{ value: "mode hybrid", label: "hybrid", description: "AGY 原生工具 + Pi 专属扩展工具混合模式（默认）" },
 			{ value: "mode agy-tools", label: "agy-tools", description: "AGY 原生工具与 Subagent 模式" },
-			{ value: "mode hybrid", label: "hybrid", description: "AGY 原生工具 + Pi 专属扩展工具混合模式" },
+			{ value: "mode pi-tools", label: "pi-tools", description: "通过 MCP 挂载 Pi 工具集主控模式" },
 		].filter((i) => i.label.startsWith(arg1) || i.value.startsWith(`mode ${arg1}`));
 	}
 
@@ -380,13 +380,13 @@ async function handleModeSubcommand(
 
 	if (!targetMode || !validModes.includes(targetMode)) {
 		if (!ctx.hasUI) {
-			ctx.ui.notify("请指定模式：/agy mode <pi-tools | agy-tools | hybrid>", "warning");
+			ctx.ui.notify("请指定模式：/agy mode <hybrid | agy-tools | pi-tools>", "warning");
 			return;
 		}
 		const options = [
-			"pi-tools — 通过 MCP 挂载并使用 Pi 工具集与审批流（默认）",
+			"hybrid — AGY 原生工具 + Pi 专属第三方扩展工具（默认）",
 			"agy-tools — 使用 AGY 原生工具、Subagents 与沙箱能力",
-			"hybrid — AGY 原生工具 + Pi 专属第三方扩展工具",
+			"pi-tools — 通过 MCP 挂载并使用 Pi 工具集与审批流",
 		];
 		const picked = await ctx.ui.select(
 			`切换工具模式（当前：${coordinator.config.toolMode}）`,

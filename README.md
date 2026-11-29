@@ -10,9 +10,9 @@
 
 - **原生模型与思考控制**：通过 `/model` 选择当前账号可用的 Gemini、Claude 等模型，直接联动 Pi 的 Thinking 档位切换与思考块折叠展示。
 - **三种工具运行模式**：
-  - `pi-tools`（默认）：通过标准 MCP 挂载并使用 Pi 内置工具、第三方 Pi 扩展工具与审批流程，保持原生 Pi 交互体验。
+  - `hybrid`（默认）：由 Antigravity 原生执行基础文件与终端工具，同时挂载 Pi 专属扩展工具。
   - `agy-tools`：使用 Antigravity 原生文件、终端、搜索、Subagents 与沙箱能力，并在 Pi 聊天流中呈现为原生工具卡片与对比 Diff。
-  - `hybrid`：同时启用 Antigravity 原生工具与 Pi 专属扩展工具。
+  - `pi-tools`：通过标准 MCP 挂载并使用 Pi 内置工具、第三方 Pi 扩展工具与审批流程，保持原生 Pi 交互体验。
 - **可选生态挂载**：支持独立控制是否将 Pi 的 MCP、Skills 与 `AGENTS.md` 规则桥接至 Antigravity。
 - **完整会话体验**：支持多模态图片输入、运行中实时转向（Steering）、`/resume` 会话恢复、`/fork` 与 `/tree` 分支导航、`/compact` 上下文压缩以及导入本机已有的 Antigravity 会话。
 - **跨平台支持**：支持 Windows、Ubuntu（Linux）与 macOS。
@@ -63,7 +63,7 @@ pi remove npm:pi-antigravity-bridge
 | 命令 | 说明 |
 |---|---|
 | `/agy` 或 `/agy status` | 查看可执行文件路径、订阅等级、当前模式、桥接状态与上下文占用 |
-| `/agy mode [pi-tools \| agy-tools \| hybrid]` | 查看或切换工具运行模式 |
+| `/agy mode [hybrid \| agy-tools \| pi-tools]` | 查看或切换工具运行模式 |
 | `/agy bridge [mcp \| skills \| agents-md] [on \| off \| auto]` | 控制是否将 Pi 的 MCP、Skills 或 `AGENTS.md` 桥接至 Antigravity |
 | `/agy agent-mode [default \| accept-edits \| plan]` | 在 `agy-tools` 或 `hybrid` 模式下切换 Antigravity 执行权限策略 |
 | `/agy refresh` | 重新探测并刷新当前账号可用的模型列表 |
@@ -76,7 +76,7 @@ pi remove npm:pi-antigravity-bridge
 
 ```json
 {
-  "toolMode": "pi-tools",
+  "toolMode": "hybrid",
   "bridgePiMcp": "auto",
   "bridgePiSkills": "auto",
   "bridgePiAgentsMd": "auto",
@@ -94,7 +94,7 @@ pi remove npm:pi-antigravity-bridge
 
 ### 常用配置项说明
 
-- `toolMode`：默认工具模式，可选 `"pi-tools"`、`"agy-tools"`、`"hybrid"`。
+- `toolMode`：默认工具模式，可选 `"hybrid"`（默认）、`"agy-tools"`、`"pi-tools"`。
 - `bridgePiMcp` / `bridgePiSkills` / `bridgePiAgentsMd`：设为 `"auto"` 时，在 `pi-tools` 模式下默认开启，在 `agy-tools` 与 `hybrid` 模式下默认关闭；设为 `true` 或 `false` 时在所有模式下强制生效。
 - `shareAgySkillsToPi`：设为 `true` 时，将 `~/.gemini/config/skills` 与项目 `.agents/skills` 中的技能同步提供给 Pi。
 - `agyExecutionMode`：控制 Antigravity 原生工具权限行为，可选 `"default"`（按规则询问）、`"accept-edits"`（自动批准工作区文件修改）、`"plan"`（先规划后执行）。

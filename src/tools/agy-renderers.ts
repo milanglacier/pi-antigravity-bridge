@@ -1,11 +1,14 @@
 import * as path from "node:path";
 import type { TextContent } from "@earendil-works/pi-ai";
 import {
+	createReadToolDefinition,
+	formatReadLineRange,
 	generateDiffString,
 	getLanguageFromPath,
 	highlightCode,
 	renderDiff,
 	type AgentToolResult,
+	type ReadToolDetails,
 	type Theme,
 	type ToolRendererResolver,
 	type ToolRenderers,
@@ -52,13 +55,68 @@ function formatDisplayPath(rawPath: string | undefined, cwd: string): string {
 	try {
 		if (!path.isAbsolute(rawPath)) return rawPath;
 		const rel = path.relative(cwd, rawPath);
-		if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+		if (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
 			return rel || ".";
 		}
 		return rawPath;
 	} catch {
 		return rawPath;
 	}
+}
+
+let cachedNativeReadRenderers:
+	| Pick<ReturnType<typeof createReadToolDefinition>, "renderCall" | "renderResult">
+	| undefined;
+
+/** 懒加载 Pi 原生 `read` 工具渲染器，供 `agy_read` 复用以保持单行折叠与展开体验完全一致 */
+function getNativeReadRenderers(): Pick<
+	ReturnType<typeof createReadToolDefinition>,
+	"renderCall" | "renderResult"
+> {
+	if (!cachedNativeReadRenderers) {
+		const def = createReadToolDefinition(".");
+		cachedNativeReadRenderers = {
+			renderCall: def.renderCall,
+			renderResult: def.renderResult,
+		};
+	}
+	return cachedNativeReadRenderers;
+}
+
+/** 将 `agy_read` 参数（`path` / `line` / `limit`）归一化为 Pi 原生 `read` 参数结构 */
+function normalizeAgyReadArgs(
+	rawArgs: unknown,
+	cwd: string,
+	fallbackDetails?: AgyMirrorToolDetails,
+): { path: string; offset?: number; limit?: number } {
+	const args = (
+		rawArgs && typeof rawArgs === "object" ? rawArgs : {}
+	) as Record<string, unknown>;
+	const rawPath =
+		(typeof args.path === "string" && args.path.trim()) ||
+		(typeof args.file_path === "string" && args.file_path.trim()) ||
+		fallbackDetails?.path?.trim();
+	const displayPath = rawPath ? formatDisplayPath(rawPath, cwd) : "";
+	const offset =
+		typeof args.offset === "number"
+			? args.offset
+			: typeof args.line === "number"
+				? args.line
+				: typeof fallbackDetails?.line === "number"
+					? fallbackDetails.line
+					: undefined;
+	const limit =
+		typeof args.limit === "number"
+			? args.limit
+			: typeof fallbackDetails?.limit === "number"
+				? fallbackDetails.limit
+				: undefined;
+
+	return {
+		path: displayPath,
+		...(offset !== undefined ? { offset } : {}),
+		...(limit !== undefined ? { limit } : {}),
+	};
 }
 
 function extractResultText(result: AgentToolResult<AgyMirrorToolDetails>): string {
@@ -93,6 +151,84 @@ function appendExpandHint(
 }
 
 export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRenderers {
+	// 文件读取完全复用 Pi 原生 `read` 渲染器：折叠态仅单行展示路径与行号范围，展开或报错时再展示正文
+	if (toolName === "agy_read") {
+		const nativeRead = getNativeReadRenderers();
+		return {
+			renderShell: "default",
+			renderCall(rawArgs: unknown, theme: Theme, context) {
+				const normalized = normalizeAgyReadArgs(rawArgs, context.cwd);
+				const argsObj = (
+					rawArgs && typeof rawArgs === "object" ? rawArgs : {}
+				) as Record<string, unknown>;
+				const title = typeof argsObj.title === "string" ? argsObj.title.trim() : "";
+
+				if (!normalized.path && title) {
+					const range = formatReadLineRange(normalized.offset, normalized.limit);
+					const rangeText = range ? theme.fg("warning", range) : "";
+					const textComp =
+						context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
+					textComp.setText(
+						`${theme.fg("toolTitle", theme.bold("read"))} ${theme.fg("accent", title)}${rangeText}`,
+					);
+					return textComp;
+				}
+
+				if (nativeRead.renderCall) {
+					return nativeRead.renderCall(normalized, theme, {
+						...context,
+						args: normalized,
+					});
+				}
+
+				const label = normalized.path || title || "...";
+				const range = formatReadLineRange(normalized.offset, normalized.limit);
+				const rangeText = range ? theme.fg("warning", range) : "";
+				return new Text(
+					`${theme.fg("toolTitle", theme.bold("read"))} ${theme.fg("accent", label)}${rangeText}`,
+					0,
+					0,
+				);
+			},
+			renderResult(
+				result: AgentToolResult<AgyMirrorToolDetails>,
+				options: ToolRenderResultOptions,
+				theme: Theme,
+				context,
+			): Component {
+				const details = (result.details ?? {}) as AgyMirrorToolDetails;
+				if (nativeRead.renderResult) {
+					const normalized = normalizeAgyReadArgs(context.args, context.cwd, details);
+					return nativeRead.renderResult(
+						result as unknown as AgentToolResult<ReadToolDetails | undefined>,
+						options,
+						theme,
+						{
+							...context,
+							args: normalized,
+						},
+					);
+				}
+
+				if (!options.expanded && !context.isError) {
+					return new Text("", 0, 0);
+				}
+				const rawText = extractResultText(result);
+				if (!rawText) {
+					return new Text("", 0, 0);
+				}
+				return new Text(
+					rawText
+						.split("\n")
+						.map((l) => theme.fg(context.isError ? "error" : "toolOutput", l))
+						.join("\n"),
+					0,
+					0,
+				);
+			},
+		};
+	}
+
 	return {
 		renderShell: "default",
 		renderCall(rawArgs: unknown, theme: Theme, context) {
@@ -105,16 +241,6 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 			const title = typeof args?.title === "string" ? args.title : "";
 
 			switch (toolName) {
-				case "agy_read": {
-					const label = displayPath || title || "file";
-					const lineInfo =
-						typeof args?.line === "number" ? theme.fg("muted", `:${args.line}`) : "";
-					return new Text(
-						`${theme.fg("toolTitle", theme.bold("read"))} ${theme.fg("accent", label)}${lineInfo}${duration}`,
-						0,
-						0,
-					);
-				}
 				case "agy_edit": {
 					const label = displayPath || title || "file";
 					return new Text(
@@ -248,8 +374,8 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 				);
 			}
 
-			// 3. 文件读取与写入：按文件后缀启用原生语法高亮
-			if (toolName === "agy_read" || toolName === "agy_write") {
+			// 3. 文件写入：按文件后缀启用原生语法高亮
+			if (toolName === "agy_write") {
 				const ctxArgs = (
 					context.args && typeof context.args === "object" ? context.args : {}
 				) as Record<string, unknown>;

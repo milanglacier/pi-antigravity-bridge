@@ -8,7 +8,7 @@ import {
 	quoteWindowsCmdArg,
 	resolveAgyBinary,
 } from "../src/acp/binary-resolver.ts";
-import { AcpProcessManager } from "../src/acp/process-manager.ts";
+import { AcpProcessManager, resolveProcessProfileForConfig } from "../src/acp/process-manager.ts";
 import type { AcpAvailableModel, AcpConfigOption } from "../src/acp/protocol.ts";
 import {
 	aggregateAcpModels,
@@ -128,26 +128,47 @@ describe("配置加载与有效开关推导", () => {
 		}
 	});
 
-	it("开箱默认使用 pi-tools，且 auto 开关在 pi-tools 与 agy-tools 模式下自动切换合理默认值", () => {
+	it("开箱默认使用 hybrid，且 auto 开关在 hybrid、agy-tools 与 pi-tools 模式下自动切换合理默认值", () => {
 		const tmpEmptyAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-default-"));
 		try {
 			const defaultCfg = loadBridgeConfig({ env: { PI_CODING_AGENT_DIR: tmpEmptyAgentDir } });
-			assert.equal(defaultCfg.toolMode, "pi-tools");
+			assert.equal(defaultCfg.toolMode, "hybrid");
 			const defaultFlags = resolveEffectiveFlags(defaultCfg);
-			assert.equal(defaultFlags.bridgePiMcp, true);
-			assert.equal(defaultFlags.bridgePiSkills, true);
-			assert.equal(defaultFlags.bridgePiAgentsMd, true);
-			assert.equal(defaultFlags.agyInheritCustomizations, false);
+			assert.equal(defaultFlags.bridgePiMcp, false);
+			assert.equal(defaultFlags.bridgePiSkills, false);
+			assert.equal(defaultFlags.bridgePiAgentsMd, false);
+			assert.equal(defaultFlags.agyInheritCustomizations, true);
+			assert.equal(defaultFlags.agyInheritMcp, true);
+
+			const defaultProfile = resolveProcessProfileForConfig(defaultCfg);
+			assert.equal(defaultProfile.disableBuiltinTools, false);
+			assert.equal(defaultProfile.excludeDefaultComponents, false);
+			assert.equal(defaultProfile.inheritCustomizations, true);
+			assert.equal(defaultProfile.inheritMcp, true);
+			assert.equal(defaultProfile.userAgentName, undefined);
+
+			const piToolsCfg = loadBridgeConfig({
+				env: { PI_CODING_AGENT_DIR: tmpEmptyAgentDir, PI_AGY_TOOL_MODE: "pi-tools" },
+			});
+			const piToolsFlags = resolveEffectiveFlags(piToolsCfg);
+			assert.equal(piToolsFlags.bridgePiMcp, true);
+			assert.equal(piToolsFlags.bridgePiSkills, true);
+			assert.equal(piToolsFlags.bridgePiAgentsMd, true);
+			assert.equal(piToolsFlags.agyInheritCustomizations, false);
+			assert.equal(piToolsFlags.agyInheritMcp, false);
+
+			const agyToolsCfg = loadBridgeConfig({
+				env: { PI_CODING_AGENT_DIR: tmpEmptyAgentDir, PI_AGY_TOOL_MODE: "agy-tools" },
+			});
+			const agyFlags = resolveEffectiveFlags(agyToolsCfg);
+			assert.equal(agyFlags.bridgePiMcp, false);
+			assert.equal(agyFlags.bridgePiSkills, false);
+			assert.equal(agyFlags.bridgePiAgentsMd, false);
+			assert.equal(agyFlags.agyInheritCustomizations, true);
+			assert.equal(agyFlags.agyInheritMcp, true);
 		} finally {
 			fs.rmSync(tmpEmptyAgentDir, { recursive: true, force: true });
 		}
-
-		const agyToolsCfg = loadBridgeConfig({ env: { PI_AGY_TOOL_MODE: "agy-tools" } });
-		const agyFlags = resolveEffectiveFlags(agyToolsCfg);
-		assert.equal(agyFlags.bridgePiMcp, false);
-		assert.equal(agyFlags.bridgePiSkills, false);
-		assert.equal(agyFlags.bridgePiAgentsMd, false);
-		assert.equal(agyFlags.agyInheritCustomizations, true);
 	});
 });
 

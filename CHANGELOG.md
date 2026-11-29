@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-11-29
+
+### Changed
+
+- 将默认工具运行模式调整为 `hybrid`：默认由 Antigravity 原生执行基础文件与终端工具，同时挂载 Pi 专属扩展工具；需要完整 Pi 工具链时可通过 `/agy mode pi-tools` 或配置文件切换。
+- 优化 Antigravity `read_file` 工具在 Pi 中的展示样式：默认折叠为与 Pi 原生 `read` 一致的单行路径与行号范围，展开或出错时再展示完整内容。
+
 ## [0.1.18] - 2026-11-28
 
 ### Fixed
