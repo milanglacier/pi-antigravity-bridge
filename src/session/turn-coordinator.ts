@@ -16,6 +16,11 @@ import {
 	type UserMessage,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	computeAgyAuthStateFingerprint,
+	isQuotaErrorMessage,
+	isQuotaOrAuthError,
+} from "../acp/auth-state.ts";
 import { BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
 import type {
 	AcpAvailableModel,
@@ -320,6 +325,15 @@ interface ManagedSessionLedger {
 	activePump?: ActiveTurnPump;
 	/** 当前会话在后端仍在途的 `session/prompt` RPC Promise（严禁在它结算前重叠发送下一条 `session/prompt`） */
 	inFlightPrompt?: Promise<void>;
+	/** 创建或上次热重载该会话时对应的外部认证元数据指纹（仅 stat 元数据，不读取凭据） */
+	authFingerprint: string;
+	/** 是否曾遭遇配额耗尽、认证失效或显式登录/刷新，下一空闲轮次需自动轮换进程并重新加载账号 */
+	authReloadPending?: boolean;
+	/** 最近一次因配额/认证错误中断轮次时，本地 SQLite 轨迹已落盘对应的 Pi 可见消息前缀，供切账号后原地无损续接 */
+	failedTurnSyncedPrefix?: {
+		messageCount: number;
+		transcriptDigest: string;
+	};
 }
 
 const DEFAULT_SESSION_KEY = "__default_pi_session__";
@@ -463,6 +477,33 @@ export class TurnCoordinator {
 		const ledger = this.ledgers.get(key);
 		if (!ledger) return;
 		await this.teardownLedger(ledger);
+	}
+
+	/**
+	 * 标记全部活跃会话在下一空闲轮次自动重载本机 `agy` 账号凭据（用于 `/agy login`、`/agy refresh` 或外部切账号后热生效）。
+	 * 默认同步退休连接池中的旧空闲进程，确保后续模型探测与新会话立即加载最新账号。
+	 */
+	async markSessionsForAuthRefresh(forceResetProcesses = true): Promise<void> {
+		for (const ledger of this.ledgers.values()) {
+			ledger.authReloadPending = true;
+		}
+		if (forceResetProcesses) {
+			await this.processManager.invalidateForAuthRefresh();
+		}
+	}
+
+	/** 当检测到配额耗尽（429）或认证失效时，同步标记全部活跃会话与当前连接需在下一轮热重载账号 */
+	private markAuthReloadRequired(
+		ledger?: ManagedSessionLedger,
+		connOverride?: AcpClientConnection,
+	): void {
+		for (const item of this.ledgers.values()) {
+			item.authReloadPending = true;
+		}
+		const targetConn = connOverride ?? ledger?.conn;
+		if (targetConn) {
+			this.processManager.markConnectionAuthStale(targetConn);
+		}
 	}
 
 	/** 在每轮对话正常稳定完结时，将最新会话锚点（含可选 SQLite 检查点）追加进 Pi `.jsonl` 分支 */
@@ -989,6 +1030,7 @@ export class TurnCoordinator {
 		const mountInfo = this.computeCustomizationMount(context.messages, cwd);
 
 		// 2c. 连续正常追问：先确认上一轮在途请求已完全收敛；若底层卡死则自动驱逐重建，否则直接复用会话与缓存
+		const currentAuthFingerprint = computeAgyAuthStateFingerprint(this.currentConfig);
 		let skipAnchorRestoreForProjectionSync = false;
 		const idleCandidate = this.ledgers.get(piSessionKey);
 		if (
@@ -1023,62 +1065,86 @@ export class TurnCoordinator {
 					) {
 						// pi-traffic-optimization 触发批量 GC（或用户关闭优化恢复原文）：在空闲轮次边界重建瘦身/还原后的新 AGY 会话
 						skipAnchorRestoreForProjectionSync = true;
-					} else if (exceedsSafeSingleStepBudget(continuationPrompts)) {
-						// 热会话中单次追问本身超过单步 64k 安全线：只读分叉并预注入前序分片后无缝续接，失败则落入路径 3 全量预注入重建
-						const toolsReady =
-							idleCandidate.toolsDigest === toolsDigest ||
-							(await this.syncLedgerToolsBetweenTurns(
+					} else {
+						const needsAuthReload =
+							Boolean(idleCandidate.authReloadPending) ||
+							idleCandidate.conn.isAuthStale ||
+							idleCandidate.authFingerprint !== currentAuthFingerprint ||
+							idleCandidate.conn.authFingerprint !== currentAuthFingerprint;
+						let authReady = true;
+						if (needsAuthReload) {
+							authReady = await this.reloadLedgerForAuthChange(
 								idleCandidate,
 								hostMcpTools,
 								toolsDigest,
-								options?.signal,
-							));
-						if (toolsReady) {
-							const preloadedBlocks = await this.tryPreloadOversizedContinuationOnLedger(
-								idleCandidate,
-								continuationPrompts,
+								mountInfo.mountedPluginPaths,
 								options?.signal,
 							);
-							if (preloadedBlocks) {
+							if (options?.signal?.aborted) {
+								writer.fail("aborted", "Request aborted by user");
+								return;
+							}
+						}
+
+						if (authReady) {
+							if (exceedsSafeSingleStepBudget(continuationPrompts)) {
+								// 热会话中单次追问本身超过单步 64k 安全线：只读分叉并预注入前序分片后无缝续接，失败则落入路径 3 全量预注入重建
+								const toolsReady =
+									idleCandidate.toolsDigest === toolsDigest ||
+									(await this.syncLedgerToolsBetweenTurns(
+										idleCandidate,
+										hostMcpTools,
+										toolsDigest,
+										options?.signal,
+									));
+								if (toolsReady) {
+									const preloadedBlocks = await this.tryPreloadOversizedContinuationOnLedger(
+										idleCandidate,
+										continuationPrompts,
+										options?.signal,
+									);
+									if (preloadedBlocks) {
+										await this.executePromptOnLedger(
+											idleCandidate,
+											preloadedBlocks,
+											visibleMessages,
+											writer,
+											model,
+											options,
+										);
+										return;
+									}
+								}
+							} else if (idleCandidate.toolsDigest === toolsDigest) {
 								await this.executePromptOnLedger(
 									idleCandidate,
-									preloadedBlocks,
+									continuationPrompts,
 									visibleMessages,
 									writer,
 									model,
 									options,
 								);
 								return;
+							} else {
+								// 跨轮次仅动态工具集合变化：优先通过活跃 SSE 或原地 session/resume 重拉 tools/list，零历史丢失
+								const syncedTools = await this.syncLedgerToolsBetweenTurns(
+									idleCandidate,
+									hostMcpTools,
+									toolsDigest,
+									options?.signal,
+								);
+								if (syncedTools) {
+									await this.executePromptOnLedger(
+										idleCandidate,
+										continuationPrompts,
+										visibleMessages,
+										writer,
+										model,
+										options,
+									);
+									return;
+								}
 							}
-						}
-					} else if (idleCandidate.toolsDigest === toolsDigest) {
-						await this.executePromptOnLedger(
-							idleCandidate,
-							continuationPrompts,
-							visibleMessages,
-							writer,
-							model,
-							options,
-						);
-						return;
-					} else {
-						// 跨轮次仅动态工具集合变化：优先通过活跃 SSE 或原地 session/resume 重拉 tools/list，零历史丢失
-						const syncedTools = await this.syncLedgerToolsBetweenTurns(
-							idleCandidate,
-							hostMcpTools,
-							toolsDigest,
-							options?.signal,
-						);
-						if (syncedTools) {
-							await this.executePromptOnLedger(
-								idleCandidate,
-								continuationPrompts,
-								visibleMessages,
-								writer,
-								model,
-								options,
-							);
-							return;
 						}
 					}
 				}
@@ -1122,18 +1188,12 @@ export class TurnCoordinator {
 		);
 	}
 
-	private tryExtractIncrementalUserPrompts(
-		ledger: ManagedSessionLedger,
-		visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+	private extractTrailingUsersFromDelta(
+		delta: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
 	): AcpPromptBlock[] | undefined {
-		if (ledger.initialReplayPending || visibleMessages.length <= ledger.syncedMessageCount) {
+		if (delta.length === 0) {
 			return undefined;
 		}
-		const prefix = visibleMessages.slice(0, ledger.syncedMessageCount);
-		if (computeTranscriptDigest(prefix) !== ledger.syncedTranscriptDigest) {
-			return undefined;
-		}
-		const delta = visibleMessages.slice(ledger.syncedMessageCount);
 		if (delta.every((m): m is UserMessage => m.role === "user")) {
 			const blocks = convertUserMessagesToPromptBlocks(delta);
 			return blocks.length > 0 ? blocks : undefined;
@@ -1163,6 +1223,170 @@ export class TurnCoordinator {
 		}
 		const blocks = convertUserMessagesToPromptBlocks(trailingUsers);
 		return blocks.length > 0 ? blocks : undefined;
+	}
+
+	private tryExtractIncrementalUserPrompts(
+		ledger: ManagedSessionLedger,
+		visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+	): AcpPromptBlock[] | undefined {
+		if (ledger.initialReplayPending) {
+			return undefined;
+		}
+		if (visibleMessages.length > ledger.syncedMessageCount) {
+			const prefix = visibleMessages.slice(0, ledger.syncedMessageCount);
+			if (computeTranscriptDigest(prefix) === ledger.syncedTranscriptDigest) {
+				const delta = visibleMessages.slice(ledger.syncedMessageCount);
+				const extracted = this.extractTrailingUsersFromDelta(delta);
+				if (extracted) {
+					return extracted;
+				}
+			}
+		}
+
+		// 若上一轮在执行若干工具步后因 429 配额耗尽/认证失效中断，AGY 本地 SQLite 轨迹已落盘这些已完成工具步；
+		// 校验失败前前缀一致后提取末尾新增用户消息（如"继续"），使账号热重载后可直接原地 session/resume 无损续接。
+		const failedPrefix = ledger.failedTurnSyncedPrefix;
+		if (failedPrefix && visibleMessages.length > failedPrefix.messageCount) {
+			const prefix = visibleMessages.slice(0, failedPrefix.messageCount);
+			if (computeTranscriptDigest(prefix) === failedPrefix.transcriptDigest) {
+				const delta = visibleMessages.slice(failedPrefix.messageCount);
+				return this.extractTrailingUsersFromDelta(delta);
+			}
+		}
+
+		return undefined;
+	}
+
+	/**
+	 * 账号切换、配额耗尽（429）或显式认证刷新后的热生效重载流程：
+	 * 1. 关闭旧会话并彻底销毁旧 ACP 进程（释放内存中的旧账号令牌及 Windows/Linux SQLite 文件锁）；
+	 * 2. 拉起读取最新本机账号凭据的全新 ACP 进程，并原地通过 `session/resume` 无损恢复原 `agySessionId`；
+	 * 3. 若当前环境无本地 SQLite 或服务端拒绝恢复，返回 `false` 由调用方基于新进程平滑回退至路径 3 重建。
+	 */
+	private async reloadLedgerForAuthChange(
+		ledger: ManagedSessionLedger,
+		hostMcpTools: Tool[],
+		toolsDigest: string,
+		mountedPluginPaths: readonly string[],
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		const previousConn = ledger.conn;
+		const targetSessionId = ledger.agySessionId;
+
+		await previousConn.closeSessionSafe(targetSessionId);
+		await this.processManager.invalidateForAuthRefresh(previousConn);
+
+		if (signal?.aborted) {
+			return false;
+		}
+
+		const freshConn = await this.processManager.acquire(
+			this.currentConfig,
+			{ mountedPluginPaths: [...mountedPluginPaths] },
+			signal,
+		);
+		const useHttpMcp = Boolean(
+			this.currentConfig.processPerSession && freshConn.capabilities?.mcpCapabilities?.http,
+		);
+
+		const adoptFreshWithoutResume = () => {
+			ledger.conn = freshConn;
+			ledger.useHttpMcp = useHttpMcp;
+			ledger.authFingerprint = freshConn.authFingerprint;
+			ledger.authReloadPending = false;
+		};
+
+		if (
+			!freshConn.capabilities?.sessionCapabilities?.resume ||
+			(await readCurrentMaxSqliteStepIdx(this.currentConfig, targetSessionId)) < 0
+		) {
+			adoptFreshWithoutResume();
+			return false;
+		}
+
+		if (ledger.mcpToken) {
+			this.httpMcpBridge.updateBindingTools(ledger.mcpToken, hostMcpTools);
+		} else if (hostMcpTools.length > 0) {
+			adoptFreshWithoutResume();
+			return false;
+		}
+
+		const mcpServers = await this.buildSessionMcpServersSpec({
+			mcpToken: ledger.mcpToken,
+			useHttpMcp,
+			cwd: ledger.cwd,
+			isProjectTrusted: ledger.isProjectTrusted,
+		});
+		const addDirs =
+			ledger.additionalDirectories.length > 0 ? ledger.additionalDirectories : undefined;
+
+		try {
+			const resumed = await freshConn.request<AcpSessionResumeResult>(
+				"session/resume",
+				{
+					sessionId: targetSessionId,
+					cwd: ledger.cwd,
+					mcpServers,
+					additionalDirectories: addDirs,
+				},
+				{ timeoutMs: 25_000, signal },
+			);
+			freshConn.trackSession(resumed.sessionId);
+			ledger.conn = freshConn;
+			ledger.useHttpMcp = useHttpMcp;
+			if (resumed.sessionId !== targetSessionId) {
+				this.ledgersByAgyId.delete(targetSessionId);
+				ledger.agySessionId = resumed.sessionId;
+				this.ledgersByAgyId.set(resumed.sessionId, ledger);
+				if (ledger.mcpToken) {
+					this.httpMcpBridge.updateBindingSessionId(ledger.mcpToken, resumed.sessionId);
+				}
+			}
+			if (resumed.configOptions) {
+				ledger.configOptions = resumed.configOptions;
+			}
+			if (resumed.models?.availableModels) {
+				ledger.availableModels = resumed.models.availableModels;
+			}
+			const tier = resumed._meta?.antigravity?.tier;
+			if (tier) {
+				ledger.tier = tier;
+				this.latestTier = tier;
+			}
+			ledger.appliedModelValue = undefined;
+			ledger.appliedThoughtLevel = undefined;
+			ledger.appliedExecMode = undefined;
+			ledger.hostMcpTools = hostMcpTools;
+			ledger.toolsDigest = toolsDigest;
+			ledger.authFingerprint = freshConn.authFingerprint;
+			ledger.authReloadPending = false;
+			ledger.failedTurnSyncedPrefix = undefined;
+			ledger.cachedPrefixTokens = 0;
+			ledger.pendingGenSlicePool = undefined;
+			ledger.lastConsumedStepIdx = Math.max(
+				ledger.lastConsumedStepIdx,
+				await readCurrentMaxSqliteStepIdx(this.currentConfig, ledger.agySessionId),
+			);
+			ledger.lastReportedUpstreamGenIdx = Math.max(
+				ledger.lastReportedUpstreamGenIdx,
+				await readCurrentMaxSqliteGenIdx(this.currentConfig, ledger.agySessionId),
+			);
+			updateAntigravityStatusBar(
+				this.activeContext,
+				this.currentConfig,
+				this.getTelemetrySnapshot(ledger.piSessionKey),
+			);
+			return true;
+		} catch (error) {
+			if (signal?.aborted) {
+				throw error;
+			}
+			if (isQuotaOrAuthError(error)) {
+				this.processManager.markConnectionAuthStale(freshConn);
+			}
+			adoptFreshWithoutResume();
+			return false;
+		}
 	}
 
 	/** 构造当前会话所需的 ACP `mcpServers` 列表（供初次建连与原地 `session/resume` 工具热重载复用） */
@@ -2568,6 +2792,7 @@ export class TurnCoordinator {
 				parkedCalls: ledgerDraft.parkedCalls!,
 				detachedCallIds: ledgerDraft.detachedCallIds!,
 				hostMcpAnnouncementIds: new Set<string>(),
+				authFingerprint: conn.authFingerprint,
 			});
 
 			this.ledgers.set(params.piSessionKey, ledger);
@@ -2580,6 +2805,11 @@ export class TurnCoordinator {
 			);
 
 			return { ledger, initialPromptBlocks };
+		} catch (error) {
+			if (isQuotaOrAuthError(error)) {
+				this.processManager.markConnectionAuthStale(conn);
+			}
+			throw error;
 		} finally {
 			if (!boundToLedger && mcpToken) {
 				this.httpMcpBridge.unregisterSessionBinding(mcpToken);
@@ -2888,11 +3118,12 @@ export class TurnCoordinator {
 					if (update.content.type === "text") {
 						const { quotaError } = writer.appendTextDelta(update.content.text);
 						if (quotaError) {
+							this.markAuthReloadRequired(ledger);
 							await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 								status: 429,
 							});
 							abortCurrentTurnSync();
-							writer.fail("error", `Antigravity quota exhausted (429): ${quotaError}`);
+							writer.fail("error", `Antigravity quota exceeded (429): ${quotaError}`);
 							return;
 						}
 					}
@@ -3101,7 +3332,8 @@ export class TurnCoordinator {
 					calibratedUsage,
 				);
 				if (quotaError) {
-					writer.fail("error", `Antigravity quota exhausted (429): ${quotaError}`);
+					this.markAuthReloadRequired(ledger);
+					writer.fail("error", `Antigravity quota exceeded (429): ${quotaError}`);
 				}
 				return;
 			}
@@ -3109,15 +3341,23 @@ export class TurnCoordinator {
 			if (item.kind === "prompt_error") {
 				const errMsg =
 					item.error instanceof Error ? item.error.message : String(item.error);
+				const quotaOrAuth = isQuotaOrAuthError(item.error);
+				if (quotaOrAuth) {
+					this.markAuthReloadRequired(ledger);
+				}
 				const statusMatch = /\b([45]\d\d)\b/.exec(errMsg);
 				if (!signal?.aborted) {
 					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
-						status: statusMatch ? Number(statusMatch[1]) : 500,
+						status: statusMatch ? Number(statusMatch[1]) : isQuotaErrorMessage(errMsg) ? 429 : 500,
 					});
 				}
 				this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "ACP prompt error");
 				ledger.activePump = undefined;
-				writer.fail(signal?.aborted ? "aborted" : "error", errMsg);
+				const formattedErrMsg =
+					isQuotaErrorMessage(errMsg) && !/quota\s+exceeded/i.test(errMsg)
+						? `Antigravity quota exceeded (429): ${errMsg}`
+						: errMsg;
+				writer.fail(signal?.aborted ? "aborted" : "error", formattedErrMsg);
 				return;
 			}
 		}
@@ -3652,12 +3892,27 @@ export class TurnCoordinator {
 			finalAssistantMessage.stopReason === "error" ||
 			finalAssistantMessage.stopReason === "aborted"
 		) {
+			// 若本轮因 429 配额耗尽/认证失效中断（且非首轮历史重放失败），记录出错前已落盘同步的消息前缀，
+			// 使切账号后输入"继续"时可通过 session/resume 无损保留本轮已完成的全部工具进度。
+			if (
+				finalAssistantMessage.stopReason === "error" &&
+				ledger.authReloadPending &&
+				!ledger.initialReplayPending &&
+				priorMessages.length > 0
+			) {
+				ledger.failedTurnSyncedPrefix = {
+					messageCount: priorMessages.length,
+					transcriptDigest: computeTranscriptDigest(priorMessages),
+				};
+			}
 			return;
 		}
 		const full = [...priorMessages, finalAssistantMessage];
 		ledger.initialReplayPending = false;
 		ledger.syncedMessageCount = full.length;
 		ledger.syncedTranscriptDigest = computeTranscriptDigest(full);
+		ledger.failedTurnSyncedPrefix = undefined;
+		ledger.authReloadPending = false;
 	}
 
 	/** 执行用完即关的无状态单轮辅助请求（用于 `/compact` 摘要等，绝不修改系统提示词且不干扰主会话） */
@@ -3848,8 +4103,17 @@ export class TurnCoordinator {
 						);
 					} catch (auxError) {
 						const message = auxError instanceof Error ? auxError.message : String(auxError);
+						if (isQuotaOrAuthError(auxError)) {
+							this.markAuthReloadRequired(undefined, conn);
+						}
 						const statusMatch = /\b([45]\d\d)\b/.exec(message);
-						await reportAuxiliaryUpstream(statusMatch ? Number(statusMatch[1]) : 500, []);
+						await reportAuxiliaryUpstream(
+							statusMatch ? Number(statusMatch[1]) : isQuotaErrorMessage(message) ? 429 : 500,
+							[],
+						);
+						if (isQuotaErrorMessage(message) && !/quota\s+exceeded/i.test(message)) {
+							throw new Error(`Antigravity quota exceeded (429): ${message}`);
+						}
 						throw auxError;
 					}
 					let status = 200;
@@ -3859,7 +4123,8 @@ export class TurnCoordinator {
 					await reportAuxiliaryUpstream(status, [20, 40]);
 
 					if (detectedQuotaErr) {
-						writer.fail("error", `Antigravity quota exhausted (429): ${detectedQuotaErr}`);
+						this.markAuthReloadRequired(undefined, conn);
+						writer.fail("error", `Antigravity quota exceeded (429): ${detectedQuotaErr}`);
 						return;
 					}
 					if (promptRes.stopReason === "cancelled") {
@@ -3874,7 +4139,8 @@ export class TurnCoordinator {
 					await cleanupTempSession();
 					const { quotaError } = writer.finishTurn(promptRes.stopReason, promptRes.usage);
 					if (quotaError) {
-						writer.fail("error", `Antigravity quota exhausted (429): ${quotaError}`);
+						this.markAuthReloadRequired(undefined, conn);
+						writer.fail("error", `Antigravity quota exceeded (429): ${quotaError}`);
 					}
 				} finally {
 					options?.signal?.removeEventListener("abort", onAuxAbort);
@@ -3907,5 +4173,15 @@ export class TurnCoordinator {
 		}
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Session closed");
 		await ledger.conn.closeSessionSafe(ledger.agySessionId);
+
+		const currentAuthFingerprint = computeAgyAuthStateFingerprint(this.currentConfig);
+		if (
+			ledger.authReloadPending ||
+			ledger.conn.isAuthStale ||
+			ledger.authFingerprint !== currentAuthFingerprint ||
+			ledger.conn.authFingerprint !== currentAuthFingerprint
+		) {
+			await this.processManager.invalidateForAuthRefresh(ledger.conn);
+		}
 	}
 }

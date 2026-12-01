@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "../config.ts";
 import { resolveEffectiveFlags } from "../config.ts";
+import { computeAgyAuthStateFingerprint } from "./auth-state.ts";
 import { buildAgySpawnSpec, type ResolvedBinary, resolveAgyBinary } from "./binary-resolver.ts";
 import {
 	type AcpElicitationCreateParams,
@@ -414,6 +415,8 @@ function scheduleOrphanedSessionDbCleanup(
 export class AcpClientConnection {
 	readonly binary: ResolvedBinary;
 	readonly profile: AcpProcessProfile;
+	/** 启动该子进程时刻采集的外部认证文件/环境元数据指纹（仅 stat 元数据，不读取凭据内容） */
+	readonly authFingerprint: string;
 	private readonly proc: ChildProcessWithoutNullStreams;
 	private readonly managedAgentDir?: string;
 	private readonly pending = new Map<JsonRpcId, PendingRpc>();
@@ -423,6 +426,9 @@ export class AcpClientConnection {
 	private readonly stderrTail: string[] = [];
 	private nextRpcId = 1;
 	private closed = false;
+	private authStale = false;
+	private disposeWhenIdle = false;
+	private disposePromise?: Promise<void>;
 	private initPromise?: Promise<AcpInitializeResult>;
 	private initResult?: AcpInitializeResult;
 	private handlers: AcpServerHandlers;
@@ -435,6 +441,7 @@ export class AcpClientConnection {
 	) {
 		this.binary = binary;
 		this.profile = profile;
+		this.authFingerprint = computeAgyAuthStateFingerprint(profile, { env });
 		this.handlers = handlers;
 
 		const { effectiveAgentName, managedAgentDir } =
@@ -517,6 +524,26 @@ export class AcpClientConnection {
 		return !this.closed && this.proc.exitCode === null && !this.proc.killed;
 	}
 
+	get activeSessionCount(): number {
+		return this.activeSessions.size;
+	}
+
+	get isAuthStale(): boolean {
+		return this.authStale;
+	}
+
+	markAuthStale(): void {
+		this.authStale = true;
+	}
+
+	/** 标记该退休连接在所有在途会话结束后自动关闭，避免强杀并发活跃会话的同时杜绝进程泄漏 */
+	markDisposeWhenIdle(): void {
+		this.disposeWhenIdle = true;
+		if (this.activeSessions.size === 0 && !this.closed) {
+			void this.dispose();
+		}
+	}
+
 	get capabilities(): AcpInitializeResult["agentCapabilities"] | undefined {
 		return this.initResult?.agentCapabilities;
 	}
@@ -535,6 +562,9 @@ export class AcpClientConnection {
 
 	untrackSession(sessionId: string): void {
 		this.activeSessions.delete(sessionId);
+		if (this.disposeWhenIdle && this.activeSessions.size === 0 && !this.closed) {
+			void this.dispose();
+		}
 	}
 
 	async ensureInitialized(signal?: AbortSignal): Promise<AcpInitializeResult> {
@@ -639,19 +669,32 @@ export class AcpClientConnection {
 
 	async closeSessionSafe(sessionId: string): Promise<void> {
 		this.activeSessions.delete(sessionId);
-		if (!this.isAlive) return;
 		try {
+			if (!this.isAlive) return;
 			await this.request("session/close", { sessionId }, { timeoutMs: 3_000 });
 		} catch {
 			// 会话已关闭或进程退出时静默忽略
+		} finally {
+			if (this.disposeWhenIdle && this.activeSessions.size === 0 && !this.closed) {
+				void this.dispose();
+			}
 		}
 	}
 
 	/** 优雅关闭连接、清理临时挂载 Agent 描述并在超时后回收跨平台子进程树 */
 	async dispose(): Promise<void> {
+		if (this.disposePromise) {
+			return this.disposePromise;
+		}
 		if (this.closed) {
 			return;
 		}
+		this.disposeWhenIdle = false;
+		this.disposePromise = this.performDispose();
+		return this.disposePromise;
+	}
+
+	private async performDispose(): Promise<void> {
 		const sessions = Array.from(this.activeSessions);
 		this.activeSessions.clear();
 
@@ -924,13 +967,22 @@ export function resolveProcessProfileForConfig(
 	};
 }
 
+interface InitializingEntry {
+	promise: Promise<AcpClientConnection>;
+	authFingerprint: string;
+	authEpoch: number;
+}
+
 /** 管理不同 Profile 的常驻 `agy acp` 进程池与统一释放 */
 export class AcpProcessManager {
 	private readonly pool = new Map<string, AcpClientConnection>();
-	private readonly initializing = new Map<string, Promise<AcpClientConnection>>();
+	private readonly initializing = new Map<string, InitializingEntry>();
 	private readonly initializingConns = new Set<AcpClientConnection>();
+	/** 已因认证切换从连接池退休、等待在途会话释放后自动退出的旧连接 */
+	private readonly retiredConns = new Set<AcpClientConnection>();
 	private sharedHandlers: AcpServerHandlers = {};
 	private disposeEpoch = 0;
+	private authEpoch = 0;
 
 	setHandlers(handlers: AcpServerHandlers): void {
 		this.sharedHandlers = handlers;
@@ -938,6 +990,9 @@ export class AcpProcessManager {
 			conn.setHandlers(handlers);
 		}
 		for (const conn of this.initializingConns) {
+			conn.setHandlers(handlers);
+		}
+		for (const conn of this.retiredConns) {
 			conn.setHandlers(handlers);
 		}
 	}
@@ -955,6 +1010,37 @@ export class AcpProcessManager {
 		return binary;
 	}
 
+	private pruneClosedRetired(): void {
+		for (const conn of this.retiredConns) {
+			if (!conn.isAlive) {
+				this.retiredConns.delete(conn);
+			}
+		}
+	}
+
+	private async retirePooledConnection(
+		key: string | undefined,
+		conn: AcpClientConnection,
+	): Promise<void> {
+		conn.markAuthStale();
+		if (key !== undefined && this.pool.get(key) === conn) {
+			this.pool.delete(key);
+		} else {
+			for (const [k, v] of this.pool.entries()) {
+				if (v === conn) {
+					this.pool.delete(k);
+				}
+			}
+		}
+		if (conn.activeSessionCount === 0) {
+			this.retiredConns.delete(conn);
+			await conn.dispose();
+		} else {
+			this.retiredConns.add(conn);
+			conn.markDisposeWhenIdle();
+		}
+	}
+
 	async acquire(
 		config: BridgeConfig,
 		profileOverride?: Partial<AcpProcessProfile>,
@@ -964,20 +1050,36 @@ export class AcpProcessManager {
 			throw signal.reason ?? new Error("请求已取消");
 		}
 
+		this.pruneClosedRetired();
 		const baseProfile = resolveProcessProfileForConfig(config);
 		const profile: AcpProcessProfile = { ...baseProfile, ...profileOverride };
 		const key = buildProfileKey(profile);
+		const currentAuthFingerprint = computeAgyAuthStateFingerprint(profile);
 
 		const existing = this.pool.get(key);
 		if (existing?.isAlive) {
-			await existing.ensureInitialized(signal);
-			return existing;
+			if (!existing.isAuthStale && existing.authFingerprint === currentAuthFingerprint) {
+				await existing.ensureInitialized(signal);
+				return existing;
+			}
+			// 外部账号/凭据元数据已变更或连接被标记为认证过时：优雅退休旧进程并启动读取新账号的全新子进程
+			await this.retirePooledConnection(key, existing);
 		}
 
-		let initTask = this.initializing.get(key);
-		if (!initTask) {
+		let initEntry = this.initializing.get(key);
+		if (
+			initEntry &&
+			(initEntry.authEpoch !== this.authEpoch ||
+				initEntry.authFingerprint !== currentAuthFingerprint)
+		) {
+			initEntry = undefined;
+		}
+
+		if (!initEntry) {
 			const epochAtStart = this.disposeEpoch;
-			initTask = (async () => {
+			const authEpochAtStart = this.authEpoch;
+			let createdEntry: InitializingEntry | undefined;
+			const promise = (async () => {
 				const binary = this.resolveBinary(config);
 				const conn = new AcpClientConnection(binary, profile, this.sharedHandlers);
 				this.initializingConns.add(conn);
@@ -987,6 +1089,17 @@ export class AcpProcessManager {
 						await conn.dispose();
 						throw new Error("Antigravity ACP 进程池已关闭");
 					}
+					const latestAuthFingerprint = computeAgyAuthStateFingerprint(profile);
+					if (
+						this.authEpoch !== authEpochAtStart ||
+						conn.isAuthStale ||
+						conn.authFingerprint !== latestAuthFingerprint
+					) {
+						// 初始化期间又发生了外部账号切换：绝不入池复用，保留给当前调用完成后由上层自然回收，或在下次认证刷新时清理
+						this.retiredConns.add(conn);
+						conn.markAuthStale();
+						return conn;
+					}
 					this.pool.set(key, conn);
 					return conn;
 				} catch (error) {
@@ -994,15 +1107,71 @@ export class AcpProcessManager {
 					throw error;
 				} finally {
 					this.initializingConns.delete(conn);
-					if (this.initializing.get(key) === initTask) {
+					if (createdEntry && this.initializing.get(key) === createdEntry) {
 						this.initializing.delete(key);
 					}
 				}
 			})();
-			this.initializing.set(key, initTask);
+			createdEntry = {
+				promise,
+				authFingerprint: currentAuthFingerprint,
+				authEpoch: authEpochAtStart,
+			};
+			initEntry = createdEntry;
+			this.initializing.set(key, initEntry);
 		}
 
-		return racePromiseWithSignal(initTask, signal);
+		return racePromiseWithSignal(initEntry.promise, signal);
+	}
+
+	/** 同步标记指定连接认证已过时，避免后续请求继续复用该连接 */
+	markConnectionAuthStale(target: AcpClientConnection): void {
+		target.markAuthStale();
+		for (const [key, conn] of this.pool.entries()) {
+			if (conn === target) {
+				this.pool.delete(key);
+			}
+		}
+		if (target.isAlive) {
+			this.retiredConns.add(target);
+			target.markDisposeWhenIdle();
+		}
+	}
+
+	/**
+	 * 因账号切换、429 配额耗尽或显式登录/刷新触发连接池认证轮换：
+	 * - 空闲连接立即优雅关闭并等待进程退出（释放 Windows/Linux SQLite 文件锁）；
+	 * - 仍有其他在途会话的连接仅移出连接池并在会话结束后自动销毁。
+	 */
+	async invalidateForAuthRefresh(target?: AcpClientConnection): Promise<void> {
+		this.authEpoch++;
+		this.pruneClosedRetired();
+
+		const toRetire = new Set<AcpClientConnection>(this.pool.values());
+		if (target) {
+			toRetire.add(target);
+		}
+		this.pool.clear();
+		this.initializing.clear();
+
+		for (const conn of this.initializingConns) {
+			conn.markAuthStale();
+		}
+
+		const disposeTasks: Promise<void>[] = [];
+		for (const conn of toRetire) {
+			conn.markAuthStale();
+			if (conn.activeSessionCount === 0) {
+				this.retiredConns.delete(conn);
+				disposeTasks.push(conn.dispose());
+			} else {
+				this.retiredConns.add(conn);
+				conn.markDisposeWhenIdle();
+			}
+		}
+		if (disposeTasks.length > 0) {
+			await Promise.allSettled(disposeTasks);
+		}
 	}
 
 	/** 从连接池驱逐并强制销毁已卡死或状态异常的单个子进程连接 */
@@ -1013,6 +1182,7 @@ export class AcpProcessManager {
 			}
 		}
 		this.initializingConns.delete(target);
+		this.retiredConns.delete(target);
 		await target.dispose();
 	}
 
@@ -1021,10 +1191,12 @@ export class AcpProcessManager {
 		const connections = new Set<AcpClientConnection>([
 			...this.pool.values(),
 			...this.initializingConns.values(),
+			...this.retiredConns.values(),
 		]);
 		this.pool.clear();
 		this.initializing.clear();
 		this.initializingConns.clear();
+		this.retiredConns.clear();
 		await Promise.allSettled(Array.from(connections, (conn) => conn.dispose()));
 	}
 }

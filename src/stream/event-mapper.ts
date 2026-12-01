@@ -15,10 +15,14 @@ import {
 import type { AcpPromptStopReason, AcpPromptUsage } from "../acp/protocol.ts";
 
 /**
- * 精确匹配 AGY CLI 在配额耗尽未恢复时注入正文的告警行（必带 `⚠` 告警前缀，避免误杀正文中普通讨论 429 的说明）。
+ * 精确匹配 AGY CLI 在配额耗尽未恢复时注入正文的告警行（必带行首 `⚠` 告警前缀，避免误杀正文中普通讨论 429 的说明）。
+ * 覆盖：
+ * - `⚠ RESOURCE_EXHAUSTED (code 429): ...`
+ * - `⚠ API error (attempt N): RESOURCE_EXHAUSTED (code 429): ...`
+ * - 新版 `agy` 直接发出的个人/模型配额耗尽告警（如 `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 48m20s.`）
  */
 const QUOTA_ERROR_LINE_REGEX =
-	/^\s*⚠\s*(?:API error\s*\(attempt\s+\d+\):\s*)?RESOURCE_EXHAUSTED\s*\(code\s*429\):.*$/i;
+	/^\s*⚠\s*(?:API error\s*\(attempt\s+\d+\):\s*)?(?:RESOURCE_EXHAUSTED\s*\(code\s*429\):.*|(?:(?:Individual|Model|Daily|Weekly|Monthly|Account|Workspace|Subscription)\s+)?quota\s+(?:reached|exceeded|exhausted)\b.*|.*(?:exhausted\s+your\s+capacity|usage\s+limit\s+(?:reached|exceeded)|rate[_\s-]?limit\s+(?:reached|exceeded)|too\s+many\s+requests)\b.*)$/i;
 
 const LEGACY_ATTEMPT_QUOTA_REGEX =
 	/^\s*⚠\s*API error\s*\(attempt\s+\d+\):.*(?:RESOURCE_EXHAUSTED|code\s*429|quota|rate[_\s-]?limit)/i;
@@ -33,6 +37,8 @@ const SUSPICIOUS_LINE_PREFIXES = [
 	"⚠",
 	"⚠ RESOURCE_EXHAUSTED",
 	"⚠ API error",
+	"⚠ Individual quota",
+	"⚠ Quota",
 ];
 
 const CJK_CHARS_REGEX = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/g;
@@ -74,7 +80,7 @@ function mightBecomeFenceOrQuotaLine(lineStartFragment: string, inFenceBlock: bo
 	}
 	for (const prefix of SUSPICIOUS_LINE_PREFIXES) {
 		if (prefix.startsWith(trimmed) || trimmed.startsWith(prefix)) {
-			return trimmed.length < 240;
+			return trimmed.length < 320;
 		}
 	}
 	return false;

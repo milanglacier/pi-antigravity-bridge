@@ -193,7 +193,10 @@ export interface CommandDependencies {
 	processManager: AcpProcessManager;
 	coordinator: TurnCoordinator;
 	toolActivation: ToolActivationController;
-	onRefreshProviderModels: (ctx: ExtensionContext) => Promise<number>;
+	onRefreshProviderModels: (
+		ctx: ExtensionContext,
+		options?: { refreshAuth?: boolean },
+	) => Promise<number>;
 }
 
 const SUBCOMMANDS: AutocompleteItem[] = [
@@ -300,10 +303,11 @@ export function registerAntigravityCommands(deps: CommandDependencies): void {
 					return;
 				}
 				case "refresh": {
-					ctx.ui.notify("正在探测 Antigravity 可用模型目录...", "info");
+					ctx.ui.notify("正在重新加载 Antigravity 账号状态并探测可用模型目录...", "info");
 					try {
-						const count = await onRefreshProviderModels(ctx);
-						ctx.ui.notify(`已刷新 Antigravity 模型目录（共 ${count} 个可用模型）。`, "info");
+						await coordinator.markSessionsForAuthRefresh(true);
+						const count = await onRefreshProviderModels(ctx, { refreshAuth: true });
+						ctx.ui.notify(`已刷新 Antigravity 账号与模型目录（共 ${count} 个可用模型）。`, "info");
 					} catch (error) {
 						ctx.ui.notify(
 							`模型刷新失败：${error instanceof Error ? error.message : String(error)}`,
@@ -527,7 +531,10 @@ async function handleAgentModeSubcommand(
 async function handleLoginSubcommand(
 	ctx: ExtensionCommandContext,
 	coordinator: TurnCoordinator,
-	onRefreshProviderModels: (ctx: ExtensionContext) => Promise<number>,
+	onRefreshProviderModels: (
+		ctx: ExtensionContext,
+		options?: { refreshAuth?: boolean },
+	) => Promise<number>,
 ): Promise<void> {
 	const bin = resolveAgyBinary({
 		configuredBin: coordinator.config.agyBin,
@@ -571,7 +578,8 @@ async function handleLoginSubcommand(
 		});
 
 		if (exitStatus === 0) {
-			const count = await onRefreshProviderModels(ctx);
+			await coordinator.markSessionsForAuthRefresh(true);
+			const count = await onRefreshProviderModels(ctx, { refreshAuth: true });
 			ctx.ui.notify(`登录完成，已加载 ${count} 个可用模型。`, "info");
 		} else {
 			ctx.ui.notify("登录流程未完成，也可在独立终端执行 `agy acp --login` 后运行 `/agy refresh`。", "warning");

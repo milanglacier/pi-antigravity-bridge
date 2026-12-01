@@ -187,6 +187,8 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 					throw new Error("官方 agy 登录未完成，可在独立终端运行 `agy acp --login` 后重试。");
 				}
 
+				await coordinator.markSessionsForAuthRefresh(true);
+
 				return {
 					access: SENTINEL_API_KEY,
 					refresh: SENTINEL_API_KEY,
@@ -223,13 +225,14 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	const refreshAndReRegisterModels = async (
 		ctx: ExtensionContext,
 		overrideSignal?: AbortSignal,
+		options?: { refreshAuth?: boolean },
 	): Promise<number> => {
 		const signal = overrideSignal ?? ctx.signal;
 		const snapshot = await probeLiveAntigravityCatalog(
 			processManager,
 			coordinator.config,
 			ctx.cwd,
-			{ signal, force: true },
+			{ signal, force: true, refreshAuth: options?.refreshAuth },
 		);
 		if (signal?.aborted) {
 			return currentModels.length;
@@ -248,7 +251,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		processManager,
 		coordinator,
 		toolActivation,
-		onRefreshProviderModels: refreshAndReRegisterModels,
+		onRefreshProviderModels: (ctx, options) => refreshAndReRegisterModels(ctx, undefined, options),
 	});
 
 	// 4. 注册可选的反向 AGY Skills 发现钩子

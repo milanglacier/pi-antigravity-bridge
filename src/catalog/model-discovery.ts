@@ -9,6 +9,10 @@ import {
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
 export type ChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
+import {
+	computeAgyAuthStateFingerprint,
+	isQuotaOrAuthError,
+} from "../acp/auth-state.ts";
 import type { AcpProcessManager } from "../acp/process-manager.ts";
 import type {
 	AcpAvailableModel,
@@ -472,7 +476,9 @@ const liveProbeStateByCachePath = new Map<
 	string,
 	{
 		inFlight?: Promise<DiscoveredCatalogSnapshot>;
+		inFlightAuthFingerprint?: string;
 		lastSnapshot?: DiscoveredCatalogSnapshot;
+		lastAuthFingerprint?: string;
 		lastAt: number;
 	}
 >();
@@ -536,6 +542,8 @@ export function removeEmptyProbeSessionFiles(config: BridgeConfig, sessionId: st
 export interface ProbeCatalogOptions {
 	signal?: AbortSignal;
 	force?: boolean;
+	/** 是否在探测前主动刷新连接池认证状态（用于 `/agy refresh`、`/agy login` 等显式刷新账号场景） */
+	refreshAuth?: boolean;
 	/** 可选环境变量覆盖（主要用于隔离模型缓存写入目录，避免测试覆写用户全局缓存） */
 	env?: NodeJS.ProcessEnv;
 }
@@ -560,9 +568,15 @@ export async function probeLiveAntigravityCatalog(
 	}
 
 	const cacheKey = resolveModelCachePath(opts.env);
+	const currentAuthFingerprint = computeAgyAuthStateFingerprint(config);
 	let state = liveProbeStateByCachePath.get(cacheKey);
+	const authChangedSinceLastProbe =
+		state?.lastAuthFingerprint !== undefined &&
+		state.lastAuthFingerprint !== currentAuthFingerprint;
 	if (
 		!opts.force &&
+		!opts.refreshAuth &&
+		!authChangedSinceLastProbe &&
 		state?.lastSnapshot &&
 		Date.now() - state.lastAt < CATALOG_FRESH_TTL_MS
 	) {
@@ -574,19 +588,33 @@ export async function probeLiveAntigravityCatalog(
 		liveProbeStateByCachePath.set(cacheKey, state);
 	}
 
-	let inFlight = state.inFlight;
+	let inFlight =
+		opts.refreshAuth || state.inFlightAuthFingerprint !== currentAuthFingerprint
+			? undefined
+			: state.inFlight;
 	if (!inFlight) {
 		const targetState = state;
-		inFlight = (async () => {
+		const runPromise = (async () => {
+			if (opts.refreshAuth) {
+				await processManager.invalidateForAuthRefresh();
+			}
 			const conn = await processManager.acquire(config, undefined);
-			const sessionRes = await conn.request<AcpSessionNewResult>(
-				"session/new",
-				{
-					cwd,
-					mcpServers: [],
-				},
-				{ timeoutMs: 20_000 },
-			);
+			let sessionRes: AcpSessionNewResult;
+			try {
+				sessionRes = await conn.request<AcpSessionNewResult>(
+					"session/new",
+					{
+						cwd,
+						mcpServers: [],
+					},
+					{ timeoutMs: 20_000 },
+				);
+			} catch (error) {
+				if (isQuotaOrAuthError(error)) {
+					processManager.markConnectionAuthStale(conn);
+				}
+				throw error;
+			}
 
 			try {
 				const { models, modelEfforts } = aggregateAcpModels(
@@ -602,6 +630,7 @@ export async function probeLiveAntigravityCatalog(
 				};
 				writeCachedCatalog(snapshot, opts.env);
 				targetState.lastSnapshot = snapshot;
+				targetState.lastAuthFingerprint = conn.authFingerprint;
 				targetState.lastAt = Date.now();
 				return snapshot;
 			} finally {
@@ -611,9 +640,14 @@ export async function probeLiveAntigravityCatalog(
 				}
 			}
 		})().finally(() => {
-			targetState.inFlight = undefined;
+			if (targetState.inFlight === runPromise) {
+				targetState.inFlight = undefined;
+				targetState.inFlightAuthFingerprint = undefined;
+			}
 		});
-		targetState.inFlight = inFlight;
+		inFlight = runPromise;
+		targetState.inFlight = runPromise;
+		targetState.inFlightAuthFingerprint = currentAuthFingerprint;
 	}
 
 	return raceCatalogProbeWithSignal(inFlight, opts.signal);
