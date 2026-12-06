@@ -183,7 +183,7 @@ export function findLatestBackendCheckpointForHistory(options: {
 type NodeSqliteModule = typeof import("node:sqlite");
 let cachedSqliteMod: NodeSqliteModule | null | undefined;
 
-async function loadNodeSqlite(): Promise<NodeSqliteModule | undefined> {
+export async function loadNodeSqlite(): Promise<NodeSqliteModule | undefined> {
 	if (cachedSqliteMod !== undefined) {
 		return cachedSqliteMod ?? undefined;
 	}

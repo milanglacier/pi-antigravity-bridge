@@ -15,6 +15,7 @@
   - `pi-tools`：通过标准 MCP 挂载并使用 Pi 内置工具、第三方 Pi 扩展工具与审批流程，保持原生 Pi 交互体验。
 - **可选生态挂载**：支持独立控制是否将 Pi 的 MCP、Skills 与 `AGENTS.md` 规则桥接至 Antigravity。
 - **完整会话体验**：支持多模态图片输入、运行中实时转向（Steering）、`/resume` 会话恢复、`/fork` 与 `/tree` 分支导航、`/compact` 上下文压缩以及导入本机已有的 Antigravity 会话。
+- **后台任务可见**：Antigravity 在后台运行的命令会在 Pi 中显示运行状态、任务日志位置与结束结果。
 - **跨平台支持**：支持 Windows、Ubuntu（Linux）与 macOS。
 
 ## 环境要求

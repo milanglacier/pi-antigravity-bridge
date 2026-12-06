@@ -66,7 +66,13 @@ import {
 	createZeroUsage,
 	StepStreamWriter,
 } from "../stream/event-mapper.ts";
-import type { AgyTurnMirrorBroker } from "../tools/agy-mirror-tools.ts";
+import type { AgyTurnMirrorBroker, DetachedMirrorCall } from "../tools/agy-mirror-tools.ts";
+import {
+	BACKGROUND_TASKS_WIDGET_KEY,
+	formatBackgroundTaskFinishedNotice,
+	formatBackgroundTaskWidgetLines,
+	formatDetachedAgentMessageNotice,
+} from "../ui/background-tasks.ts";
 import {
 	updateAntigravityStatusBar,
 	type RuntimeTelemetrySnapshot,
@@ -95,6 +101,12 @@ import {
 	readSqliteGenerationUsagesSinceWithRetry,
 	waitForSqliteToolStepsSettled,
 } from "./checkpoint-sync.ts";
+import {
+	AgyBackgroundTaskTracker,
+	type BackgroundTaskRecord,
+	lookupBackgroundTaskDetails,
+	readTaskLogLastLine,
+} from "./background-tasks.ts";
 import { prepareCustomizationMount } from "./customization-mounter.ts";
 import {
 	buildDetachedToolResultBlocks,
@@ -483,6 +495,13 @@ export class TurnCoordinator {
 		(update: AcpSessionUpdatePayload) => void
 	>();
 	private readonly httpMcpBridge: LocalHttpMcpBridge;
+	private readonly backgroundTasks = new AgyBackgroundTaskTracker();
+	private readonly detachedAgentMessages = new Map<
+		string,
+		{ text: string; timer?: ReturnType<typeof setTimeout> }
+	>();
+	private backgroundWidgetTimer?: ReturnType<typeof setInterval>;
+	private backgroundWidgetShown = false;
 	private currentConfig: BridgeConfig;
 	private activeContext?: ExtensionContext;
 	private latestTier?: AcpTierInfo;
@@ -498,6 +517,9 @@ export class TurnCoordinator {
 		this.mirrorBroker = mirrorBroker;
 		this.currentConfig = initialConfig;
 		this.httpMcpBridge = new LocalHttpMcpBridge(initialConfig.mcpHoldLimitMs);
+		this.mirrorBroker.setDetachedCallListener((agySessionId, calls) =>
+			this.handleDetachedMirrorCalls(agySessionId, calls),
+		);
 
 		this.processManager.setHandlers({
 			onSessionUpdate: (notification) => this.handleSessionUpdate(notification),
@@ -541,6 +563,7 @@ export class TurnCoordinator {
 			usedTokens: ledger?.usedTokens,
 			windowSize: ledger?.windowSize,
 			backendCompactedRecently: ledger?.backendCompactedRecently,
+			runningBackgroundTasks: this.backgroundTasks.listRunning().length,
 		};
 	}
 
@@ -735,6 +758,7 @@ export class TurnCoordinator {
 		}
 		this.httpMcpBridge.markSessionTurnCancelled(ledger.agySessionId);
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Aborted");
+		this.clearBackgroundTasksForSession(ledger.agySessionId);
 		for (const [, parked] of ledger.parkedCalls) {
 			parked.settle({
 				isError: true,
@@ -806,6 +830,7 @@ export class TurnCoordinator {
 			this.httpMcpBridge.unregisterSessionBinding(ledger.mcpToken);
 		}
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Session reset");
+		this.clearBackgroundTasksForSession(ledger.agySessionId);
 		await this.processManager.evict(ledger.conn);
 	}
 
@@ -855,6 +880,16 @@ export class TurnCoordinator {
 		}
 		this.ledgers.clear();
 		this.ledgersByAgyId.clear();
+		this.backgroundTasks.clear();
+		for (const entry of this.detachedAgentMessages.values()) {
+			if (entry.timer) clearTimeout(entry.timer);
+		}
+		this.detachedAgentMessages.clear();
+		if (this.backgroundWidgetTimer) {
+			clearInterval(this.backgroundWidgetTimer);
+			this.backgroundWidgetTimer = undefined;
+		}
+		this.backgroundWidgetShown = false;
 		await this.httpMcpBridge.dispose();
 		await this.processManager.disposeAll();
 	}
@@ -959,7 +994,15 @@ export class TurnCoordinator {
 		) {
 			// 在推入队列的同时立即结算仍未显式上报 completed 的挂起镜像工具，消除队列尚未被下一轮消费时的死锁窗口
 			this.mirrorBroker.completePendingCallsImplicitly(sessionId);
-			ledger.activePump?.queue.push({ kind: "acp_update", update });
+			const pump = ledger.activePump;
+			if (!pump || pump.finished) {
+				// 轮次之外到达的正文（如后台任务完成后的汇报）没有活跃 pump 承接，改为通知用户
+				if (update.sessionUpdate === "agent_message_chunk") {
+					this.collectDetachedAgentMessage(sessionId, update);
+				}
+				return;
+			}
+			pump.queue.push({ kind: "acp_update", update });
 			return;
 		}
 
@@ -983,7 +1026,8 @@ export class TurnCoordinator {
 				return;
 			}
 
-			// 模式 A / Hybrid 下的 AGY 原生工具调用
+			// 模式 A / Hybrid 下的 AGY 原生工具调用：先同步登记状态，避免紧随其后到达的正文触发隐式完结时找不到该调用
+			this.mirrorBroker.registerOrUpdateCall(sessionId, update);
 			ledger.activePump?.queue.push({ kind: "acp_update", update });
 			return;
 		}
@@ -993,12 +1037,122 @@ export class TurnCoordinator {
 				ledger.hostMcpAnnouncementIds.has(update.toolCallId) ||
 				this.isHostMcpToolEvent(ledger, update.title, update.name);
 			if (!isHostMcp && ledger.toolMode !== "pi-tools") {
-				this.mirrorBroker.registerOrUpdateCall(sessionId, update);
+				if (this.backgroundTasks.has(sessionId, update.toolCallId)) {
+					// 已转入后台的命令由跟踪器接手，迟到的终态更新不再静默丢弃
+					const finished = this.backgroundTasks.applyToolCallUpdate(sessionId, update);
+					this.refreshBackgroundTaskUi();
+					if (finished) {
+						this.notifyBackgroundTaskFinished(finished);
+					}
+				} else {
+					this.mirrorBroker.registerOrUpdateCall(sessionId, update);
+					const terminated = this.backgroundTasks.markKilledByTaskId(sessionId, update);
+					if (terminated) {
+						this.refreshBackgroundTaskUi();
+						this.notifyBackgroundTaskFinished(terminated);
+					}
+				}
 			}
 			return;
 		}
 
 		ledger.activePump?.queue.push({ kind: "acp_update", update });
+	}
+
+	/** 接手模型已继续下一步但仍在后台运行的原生命令：登记跟踪并补齐任务 ID 与日志路径 */
+	private handleDetachedMirrorCalls(agySessionId: string, calls: DetachedMirrorCall[]): void {
+		for (const call of calls) {
+			this.backgroundTasks.register(agySessionId, call);
+			void this.resolveBackgroundTaskDetails(agySessionId, call.toolCallId);
+		}
+		this.refreshBackgroundTaskUi();
+	}
+
+	private async resolveBackgroundTaskDetails(
+		agySessionId: string,
+		toolCallId: string,
+	): Promise<void> {
+		for (const delayMs of [0, 400, 2_000]) {
+			if (delayMs > 0) {
+				await new Promise<void>((resolve) => {
+					const wait = setTimeout(resolve, delayMs);
+					wait.unref?.();
+				});
+			}
+			if (!this.backgroundTasks.has(agySessionId, toolCallId)) return;
+			const details = await lookupBackgroundTaskDetails(
+				this.currentConfig,
+				agySessionId,
+				toolCallId,
+			);
+			if (!details) continue;
+			this.backgroundTasks.attachDetails(agySessionId, toolCallId, details);
+			this.mirrorBroker.attachBackgroundTaskInfo(toolCallId, details);
+			this.refreshBackgroundTaskUi();
+			return;
+		}
+	}
+
+	private collectDetachedAgentMessage(
+		agySessionId: string,
+		update: Extract<AcpSessionUpdatePayload, { content: unknown }>,
+	): void {
+		if (update.content.type !== "text" || !update.content.text) return;
+		const entry = this.detachedAgentMessages.get(agySessionId) ?? { text: "" };
+		entry.text += update.content.text;
+		if (entry.timer) clearTimeout(entry.timer);
+		entry.timer = setTimeout(() => {
+			this.detachedAgentMessages.delete(agySessionId);
+			const ctx = this.activeContext;
+			if (!ctx?.hasUI) return;
+			const message = formatDetachedAgentMessageNotice(entry.text);
+			if (message) {
+				ctx.ui.notify?.(message, "info");
+			}
+		}, 1_200);
+		entry.timer.unref?.();
+		this.detachedAgentMessages.set(agySessionId, entry);
+	}
+
+	private notifyBackgroundTaskFinished(record: BackgroundTaskRecord): void {
+		const ctx = this.activeContext;
+		if (!ctx?.hasUI) return;
+		const { message, level } = formatBackgroundTaskFinishedNotice(record);
+		ctx.ui.notify?.(message, level);
+	}
+
+	private clearBackgroundTasksForSession(agySessionId: string): void {
+		this.backgroundTasks.clearSession(agySessionId);
+		const pending = this.detachedAgentMessages.get(agySessionId);
+		if (pending?.timer) clearTimeout(pending.timer);
+		this.detachedAgentMessages.delete(agySessionId);
+		this.refreshBackgroundTaskUi();
+	}
+
+	/** 刷新后台任务挂件与状态栏；存在运行中任务时启动定时刷新以更新耗时与最新输出 */
+	private refreshBackgroundTaskUi(): void {
+		const ctx = this.activeContext;
+		const running = this.backgroundTasks.listRunning();
+
+		if (ctx?.hasUI && (running.length > 0 || this.backgroundWidgetShown)) {
+			const lines = formatBackgroundTaskWidgetLines(running, Date.now(), (record) =>
+				readTaskLogLastLine(record.logPath),
+			);
+			ctx.ui.setWidget?.(BACKGROUND_TASKS_WIDGET_KEY, lines);
+			this.backgroundWidgetShown = lines !== undefined;
+		}
+
+		if (running.length > 0) {
+			if (!this.backgroundWidgetTimer) {
+				this.backgroundWidgetTimer = setInterval(() => this.refreshBackgroundTaskUi(), 5_000);
+				this.backgroundWidgetTimer.unref?.();
+			}
+		} else if (this.backgroundWidgetTimer) {
+			clearInterval(this.backgroundWidgetTimer);
+			this.backgroundWidgetTimer = undefined;
+		}
+
+		updateAntigravityStatusBar(ctx, this.currentConfig, this.getTelemetrySnapshot());
 	}
 
 	private getSafeRegisteredTools(): Array<{ name: string; promptGuidelines?: readonly string[] }> {
@@ -4718,6 +4872,7 @@ export class TurnCoordinator {
 			this.httpMcpBridge.unregisterSessionBinding(ledger.mcpToken);
 		}
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Session closed");
+		this.clearBackgroundTasksForSession(ledger.agySessionId);
 		await ledger.conn.closeSessionSafe(ledger.agySessionId);
 
 		const currentAuthFingerprint = computeAgyAuthStateFingerprint(this.currentConfig);

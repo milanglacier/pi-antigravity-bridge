@@ -36,6 +36,8 @@ const MirrorToolParamsSchema = Type.Object(
 		command: Type.Optional(Type.String()),
 		query: Type.Optional(Type.String()),
 		agentRole: Type.Optional(Type.String()),
+		action: Type.Optional(Type.String()),
+		taskId: Type.Optional(Type.String()),
 	},
 	{ additionalProperties: true },
 );
@@ -43,6 +45,35 @@ const MirrorToolParamsSchema = Type.Object(
 export interface ClassifiedMirrorCall {
 	mirrorToolName: AgyMirrorToolName;
 	arguments: JsonObject;
+}
+
+/** 已转入后台运行的原生命令描述，供上层跟踪其后续终态 */
+export interface DetachedMirrorCall {
+	toolCallId: string;
+	command: string;
+	daemon: boolean;
+}
+
+/** 等待后台任务 ID 与日志路径回填的最长时间，超时后按未知处理 */
+const BACKGROUND_TASK_INFO_GRACE_MS = 800;
+
+function isDaemonInput(raw: unknown): boolean {
+	const obj = asRecord(raw);
+	if (!obj) return false;
+	const value = obj.IsDaemon;
+	return (
+		value === true ||
+		(typeof value === "string" && value.trim().toLowerCase() === "true")
+	);
+}
+
+/** 判断原生命令在模型继续下一步后是否仍会后台运行：守护进程或带完成通知的异步命令 */
+export function isBackgroundCommandInput(raw: unknown): boolean {
+	const obj = asRecord(raw);
+	if (!obj) return false;
+	if (isDaemonInput(obj)) return true;
+	const timeout = obj.NotificationTimeoutSeconds;
+	return typeof timeout === "number" && Number.isFinite(timeout);
 }
 
 function asRecord(val: unknown): Record<string, unknown> | undefined {
@@ -155,13 +186,19 @@ export function classifyAgyToolCall(input: {
 		lowerTitle.includes("swarm") ||
 		lowerTitle.includes("workflow");
 	const isExplicitReadName = lowerName === "read_file" || lowerName === "view_file";
+	const isTaskManagerCall = lowerName === "manage_task";
+	const isDaemonCommand = isDaemonInput(rawObj);
 
 	let mirrorToolName: AgyMirrorToolName = "agy_tool";
 
-	if (isExplicitSubagentTitle) {
+	if (isTaskManagerCall) {
+		mirrorToolName = "agy_task";
+	} else if (isExplicitSubagentTitle) {
 		mirrorToolName = "agy_subagent";
 	} else if (isExplicitReadName) {
 		mirrorToolName = "agy_read";
+	} else if (isDaemonCommand) {
+		mirrorToolName = "agy_task";
 	} else if (kind === "execute" || command !== undefined || lowerTitle.startsWith("run ")) {
 		mirrorToolName = "agy_bash";
 	} else if (hasDiffBlock || kind === "edit" || lowerTitle.startsWith("edit")) {
@@ -192,6 +229,12 @@ export function classifyAgyToolCall(input: {
 	if (command) args.command = command;
 	if (query) args.query = query;
 	if (agentRole) args.agentRole = agentRole;
+	if (mirrorToolName === "agy_task") {
+		const action = pickFirstString(rawObj, ["Action", "action"]);
+		const taskId = pickFirstString(rawObj, ["TaskId", "taskId", "task_id"]);
+		if (action) args.action = action;
+		if (taskId) args.taskId = taskId;
+	}
 
 	return {
 		mirrorToolName,
@@ -210,6 +253,16 @@ interface TrackedMirrorCallState {
 	command?: string;
 	query?: string;
 	agentRole?: string;
+	action?: string;
+	taskId?: string;
+	logPath?: string;
+	rawInput?: unknown;
+	daemon?: boolean;
+	/** 模型已继续下一步但命令仍在后台运行 */
+	detached?: boolean;
+	/** 后台任务信息回填或超时后结算 */
+	detachReady?: Promise<void>;
+	resolveDetachReady?: () => void;
 	status: AcpToolStatus;
 	contentBlocks: Array<TextContent | ImageContent>;
 	diffs: AgyDiffPayload[];
@@ -261,6 +314,60 @@ function formatRawOutputFallback(rawOutput: unknown): string | undefined {
 	}
 }
 
+const ANSI_CSI_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+const TERMINAL_SPINNER_CHAR = /[⣾⣽⣻⢿⡿⣟⣯⣷⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
+const TERMINAL_SPINNER_FRAME = /^[⣾⣽⣻⢿⡿⣟⣯⣷⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+$/;
+
+function isTerminalSpinnerFrame(segment: string): boolean {
+	const visibleText = segment.replace(ANSI_CSI_SEQUENCE, "").trim();
+	return TERMINAL_SPINNER_FRAME.test(visibleText);
+}
+
+/** 移除命令行加载动画帧，保留同一输出中的正常文本及与动画无关的回车进度 */
+export function stripTerminalSpinnerFrames(text: string): string {
+	if (!TERMINAL_SPINNER_CHAR.test(text)) return text;
+
+	const rawLines = text.split("\n");
+	let frameCount = 0;
+	let hasCarriageReturnFrame = false;
+	for (const rawLine of rawLines) {
+		const segments = rawLine.split("\r");
+		for (const segment of segments) {
+			if (!isTerminalSpinnerFrame(segment)) continue;
+			frameCount++;
+			if (segments.length > 1) hasCarriageReturnFrame = true;
+		}
+	}
+
+	// 单独的盲文字符也可能是正常输出；仅在出现回车覆盖或多帧序列时按动画处理
+	if (!hasCarriageReturnFrame && frameCount < 2) return text;
+
+	const cleanedLines: string[] = [];
+	for (const rawLine of rawLines) {
+		if (!TERMINAL_SPINNER_CHAR.test(rawLine)) {
+			cleanedLines.push(rawLine);
+			continue;
+		}
+
+		const segments = rawLine.split("\r");
+		if (!segments.some(isTerminalSpinnerFrame)) {
+			cleanedLines.push(rawLine);
+			continue;
+		}
+
+		const keptSegments = segments.filter((segment) => {
+			if (isTerminalSpinnerFrame(segment)) return false;
+			return segment.replace(ANSI_CSI_SEQUENCE, "").trim().length > 0;
+		});
+		if (keptSegments.length === 0) continue;
+
+		const trailingCarriageReturn = rawLine.endsWith("\r") ? "\r" : "";
+		cleanedLines.push(`${keptSegments.join("\r")}${trailingCarriageReturn}`);
+	}
+
+	return cleanedLines.join("\n");
+}
+
 /**
  * 模式 A 镜像工具状态中枢，同时承载：
  * 1. `tool_call` / `tool_call_update` 与 `Mirror.execute()` 的跨循环实时同步；
@@ -271,9 +378,17 @@ export class AgyTurnMirrorBroker {
 	private readonly calls = new Map<string, TrackedMirrorCallState>();
 	private fallbackUiContext?: ExtensionContext;
 	private permissionMutex: Promise<void> = Promise.resolve();
+	private detachedCallListener?: (agySessionId: string, calls: DetachedMirrorCall[]) => void;
 
 	setFallbackUiContext(ctx: ExtensionContext | undefined): void {
 		this.fallbackUiContext = ctx;
+	}
+
+	/** 注册「命令转入后台运行」回调，由协调器接手后续跟踪与界面展示 */
+	setDetachedCallListener(
+		listener: (agySessionId: string, calls: DetachedMirrorCall[]) => void,
+	): void {
+		this.detachedCallListener = listener;
 	}
 
 	registerOrUpdateCall(
@@ -314,6 +429,16 @@ export class AgyTurnMirrorBroker {
 					typeof classified.arguments.agentRole === "string"
 						? classified.arguments.agentRole
 						: undefined,
+				action:
+					typeof classified.arguments.action === "string"
+						? classified.arguments.action
+						: undefined,
+				taskId:
+					typeof classified.arguments.taskId === "string"
+						? classified.arguments.taskId
+						: undefined,
+				rawInput: payload.rawInput ?? payload.args,
+				daemon: isDaemonInput(payload.rawInput ?? payload.args),
 				status: payload.status ?? "pending",
 				contentBlocks: [],
 				diffs: [],
@@ -347,6 +472,18 @@ export class AgyTurnMirrorBroker {
 			if (typeof classified.arguments.agentRole === "string") {
 				state.agentRole = classified.arguments.agentRole;
 			}
+			if (typeof classified.arguments.action === "string") {
+				state.action = classified.arguments.action;
+			}
+			if (typeof classified.arguments.taskId === "string") {
+				state.taskId = classified.arguments.taskId;
+			}
+			if (payload.rawInput !== undefined) {
+				state.rawInput = payload.rawInput;
+			} else if (payload.args !== undefined) {
+				state.rawInput = payload.args;
+			}
+			state.daemon = isDaemonInput(state.rawInput);
 		}
 
 		if (payload.content && payload.content.length > 0) {
@@ -402,6 +539,9 @@ export class AgyTurnMirrorBroker {
 
 		// 若在 Pi 调度到 execute() 前该原生工具已极速执行完毕，直接返回结果并清理记录
 		if (state.completed) {
+			if (state.detachReady) {
+				await state.detachReady;
+			}
 			const finalRes = this.buildToolResult(state);
 			this.calls.delete(toolCallId);
 			if (state.failed) {
@@ -455,16 +595,68 @@ export class AgyTurnMirrorBroker {
 	 * 自动结算该会话下所有挂起的镜像工具以防死锁。
 	 */
 	completePendingCallsImplicitly(agySessionId: string): void {
+		const detached: DetachedMirrorCall[] = [];
+
 		for (const state of Array.from(this.calls.values())) {
 			if (state.agySessionId !== agySessionId || state.completed) continue;
+
+			const isBackground =
+				state.status !== "completed" &&
+				state.status !== "failed" &&
+				isBackgroundCommandInput(state.rawInput);
+
 			state.completed = true;
-			state.status = "completed";
-			if (state.resolveCompletion) {
+			if (isBackground) {
+				state.detached = true;
+				state.daemon = isDaemonInput(state.rawInput);
+				state.detachReady = new Promise<void>((resolve) => {
+					const timer = setTimeout(resolve, BACKGROUND_TASK_INFO_GRACE_MS);
+					timer.unref?.();
+					state.resolveDetachReady = () => {
+						clearTimeout(timer);
+						resolve();
+					};
+				});
+				detached.push({
+					toolCallId: state.toolCallId,
+					command: state.command ?? state.title ?? "",
+					daemon: state.daemon,
+				});
+			} else {
+				state.status = "completed";
+			}
+
+			if (state.detachReady) {
+				// 后台任务先等待任务 ID 与日志路径回填（带上限），再结算镜像结果
+				void state.detachReady.then(() => {
+					const resolver = state.resolveCompletion;
+					state.resolveCompletion = undefined;
+					resolver?.(this.buildToolResult(state));
+				});
+			} else if (state.resolveCompletion) {
 				const resolver = state.resolveCompletion;
 				state.resolveCompletion = undefined;
 				resolver(this.buildToolResult(state));
 			}
 		}
+
+		if (detached.length > 0) {
+			this.detachedCallListener?.(agySessionId, detached);
+		}
+	}
+
+	/** 回填后台任务 ID 与日志路径，使镜像结果与界面展示包含完整任务信息 */
+	attachBackgroundTaskInfo(
+		toolCallId: string,
+		details: { taskId?: string; logPath?: string },
+	): void {
+		const state = this.calls.get(toolCallId);
+		if (!state) return;
+		if (details.taskId) state.taskId = details.taskId;
+		if (details.logPath) state.logPath = details.logPath;
+		const resolve = state.resolveDetachReady;
+		state.resolveDetachReady = undefined;
+		resolve?.();
 	}
 
 	/** 会话异常终止或取消时清理残留状态 */
@@ -631,6 +823,21 @@ export class AgyTurnMirrorBroker {
 				},
 			];
 		}
+		if (content.length === 0 && state.detached) {
+			const lines = [state.daemon ? "后台任务已启动" : "命令已转入后台运行"];
+			if (state.command) lines.push(`命令：${state.command}`);
+			if (state.taskId) lines.push(`任务 ID：${state.taskId}`);
+			if (state.logPath) lines.push(`日志：${state.logPath}`);
+			content = [{ type: "text", text: lines.join("\n") }];
+		}
+
+		if (state.kind === "execute" || state.command !== undefined) {
+			content = content.map((block) =>
+				block.type === "text"
+					? { type: "text", text: stripTerminalSpinnerFrames(block.text) }
+					: block,
+			);
+		}
 
 		return {
 			content,
@@ -643,6 +850,10 @@ export class AgyTurnMirrorBroker {
 				command: state.command,
 				query: state.query,
 				agentRole: state.agentRole,
+				action: state.action,
+				taskId: state.taskId,
+				logPath: state.logPath,
+				detached: state.detached ? true : undefined,
 				diffs: state.diffs.length > 0 ? state.diffs : undefined,
 				status: state.status,
 			},
@@ -665,6 +876,7 @@ export function createAgyMirrorToolDefinitions(
 		agy_bash: "Antigravity Shell",
 		agy_search: "Antigravity Search",
 		agy_subagent: "Antigravity Subagent",
+		agy_task: "Antigravity Background Task",
 		agy_tool: "Antigravity Tool",
 	};
 

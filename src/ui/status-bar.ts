@@ -11,6 +11,8 @@ export interface RuntimeTelemetrySnapshot {
 	usedTokens?: number;
 	windowSize?: number;
 	backendCompactedRecently?: boolean;
+	/** 当前仍在后台运行的 Antigravity 原生命令数量 */
+	runningBackgroundTasks?: number;
 }
 
 /**
@@ -40,6 +42,10 @@ export function updateAntigravityStatusBar(
 
 	if (telemetry.backendCompactedRecently) {
 		badge += " [checkpointed]";
+	}
+
+	if ((telemetry.runningBackgroundTasks ?? 0) > 0) {
+		badge += ` · 后台任务 ${telemetry.runningBackgroundTasks}`;
 	}
 
 	ctx.ui.setStatus(STATUS_BAR_KEY, badge);

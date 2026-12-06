@@ -37,7 +37,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 const mockRootDir = path.dirname(fileURLToPath(import.meta.url));
@@ -391,6 +391,79 @@ rl.on("line", async (line) => {
         sess.inFlightPromptId = undefined;
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       }, 25);
+      return;
+    }
+
+    if (lastBlockText === "TRIGGER_BACKGROUND_TASK" && sess) {
+      // 模拟真实 agy：守护命令的 tool_call 之后模型立刻继续并结束本轮，
+      // 任务真正结束后才在没有 session/prompt 在途时补发 tool_call_update 与汇报正文
+      const toolCallId = "native_daemon_1";
+      const tasksDir = path.join(mockRootDir, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "tasks");
+      fs.mkdirSync(tasksDir, { recursive: true });
+      const taskLogPath = path.join(tasksDir, "task-9.log");
+      fs.writeFileSync(taskLogPath, "tick 1\\n", "utf8");
+
+      seedConversationDb(sessionId);
+      const taskDb = new DatabaseSync(path.join(mockRootDir, ".gemini", "antigravity-cli", "conversations", sessionId + ".db"));
+      const varint = (n) => { const out = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; out.push(b); } while (n); return Buffer.from(out); };
+      const strField = (tag, value) => { const b = Buffer.from(value, "utf8"); return Buffer.concat([Buffer.from([tag]), varint(b.length), b]); };
+      const taskDetails = Buffer.concat([
+        strField(0x0a, sessionId + "/task-9"),
+        strField(0x12, pathToFileURL(taskLogPath).href)
+      ]);
+      taskDb.prepare("INSERT INTO steps (idx, step_type, status, metadata, task_details) VALUES (?, 132, 2, ?, ?)").run(0, Buffer.from("call:" + toolCallId, "utf8"), taskDetails);
+      taskDb.close();
+
+      const daemonInput = { CommandLine: "bash -c 'tick'", IsDaemon: true, WaitMsBeforeAsync: 1000 };
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId,
+            name: "run_command",
+            args: daemonInput,
+            status: "in_progress",
+            kind: "execute",
+            title: "bash -c 'tick'",
+            rawInput: daemonInput
+          }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已启动" } } }
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } } });
+
+      setTimeout(() => {
+        fs.appendFileSync(taskLogPath, "tick 2\\n", "utf8");
+        const output = "Command exited with code 0.\\n\\nCommand output:\\ntick 1\\ntick 2\\n";
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              name: "run_command",
+              status: "completed",
+              kind: "execute",
+              rawOutput: { output, exit_code: 0 },
+              content: [{ type: "content", content: { type: "text", text: output } }]
+            }
+          }
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "后台命令已结束" } } }
+        });
+      }, 1_200);
       return;
     }
 
@@ -1720,6 +1793,144 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 				.map((c) => c.text)
 				.join("");
 			assert.equal(text2, "Native edit done!");
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("后台任务：守护命令启动可见、运行中挂件提示、迟到终态与轮次外正文均转为通知", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-bg-"));
+		const binPath = writeMockAgyExecutable(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "agy-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+
+		const pm = new AcpProcessManager();
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), pm, broker, cfg);
+		const mirrorTools = createAgyMirrorToolDefinitions(broker);
+
+		const notifications: string[] = [];
+		const widgets: Array<string[] | undefined> = [];
+		const statuses: Array<string | undefined> = [];
+		const stubUiCtx = {
+			hasUI: true,
+			cwd: tmpRoot,
+			model: TEST_MODEL,
+			ui: {
+				async select(_title: string, options: string[]) {
+					return options[0];
+				},
+				setStatus(_key: string, text?: string) {
+					statuses.push(text);
+				},
+				notify(message: string) {
+					notifications.push(message);
+				},
+				setWidget(_key: string, content?: string[]) {
+					widgets.push(content);
+				},
+			},
+		} as unknown as ExtensionContext;
+		coord.setActiveContext(stubUiCtx);
+
+		const waitUntil = async (predicate: () => boolean, timeoutMs = 10_000): Promise<void> => {
+			const deadline = Date.now() + timeoutMs;
+			while (!predicate()) {
+				if (Date.now() > deadline) {
+					throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+				}
+				await new Promise((r) => setTimeout(r, 25));
+			}
+		};
+
+		try {
+			// 第 1 步：守护命令的 tool_call 之后模型立刻继续，镜像工具应结算为“后台任务已启动”
+			const ctx1 = normalizeContext({
+				messages: [{ role: "user", content: "TRIGGER_BACKGROUND_TASK", timestamp: 1 }],
+			});
+			const msg1 = await coord
+				.streamSimple(TEST_MODEL, ctx1, { sessionId: "pi-sess-bg" })
+				.result();
+
+			assert.equal(msg1.stopReason, "toolUse");
+			const mirrorCall = msg1.content.find((c): c is ToolCall => c.type === "toolCall");
+			assert.ok(mirrorCall);
+			assert.equal(mirrorCall.name, "agy_task");
+			assert.equal(mirrorCall.arguments.command, "bash -c 'tick'");
+
+			const taskTool = mirrorTools.find((t) => t.name === "agy_task")!;
+			const mirrorResult = await taskTool.execute(
+				mirrorCall.id,
+				mirrorCall.arguments,
+				undefined,
+				undefined,
+				stubUiCtx as never,
+			);
+			const resultText = mirrorResult.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
+			assert.equal(
+				resultText,
+				"后台任务已启动\n命令：bash -c 'tick'\n任务 ID：mock-session-1/task-9\n日志：" +
+					path.join(
+						tmpRoot,
+						".gemini",
+						"antigravity-cli",
+						"brain",
+						"mock-session-1",
+						".system_generated",
+						"tasks",
+						"task-9.log",
+					),
+			);
+
+			// 运行期间：挂件与状态栏均可见
+			assert.ok(widgets.some((w) => w?.some((line) => line.includes("bash -c 'tick'"))));
+			assert.ok(statuses.some((s) => s?.includes("后台任务 1")));
+
+			// 第 2 步：续接同一后台 ACP Turn 的剩余正文
+			const ctx2 = normalizeContext({
+				messages: [
+					{ role: "user", content: "TRIGGER_BACKGROUND_TASK", timestamp: 1 },
+					msg1,
+					{
+						role: "toolResult",
+						toolCallId: mirrorCall.id,
+						toolName: "agy_task",
+						content: mirrorResult.content,
+						isError: false,
+						timestamp: 2,
+					},
+				],
+			});
+			const msg2 = await coord
+				.streamSimple(TEST_MODEL, ctx2, { sessionId: "pi-sess-bg" })
+				.result();
+			assert.equal(msg2.stopReason, "stop");
+			assert.equal(
+				msg2.content
+					.filter((c) => c.type === "text")
+					.map((c) => c.text)
+					.join(""),
+				"已启动",
+			);
+
+			// 任务真正结束后的迟到终态与轮次外正文不再静默丢弃
+			await waitUntil(
+				() =>
+					notifications.some((n) => n.includes("后台任务已结束（退出码 0）")) &&
+					notifications.some((n) => n === "Antigravity：后台命令已结束"),
+			);
+			assert.ok(notifications.some((n) => n.includes("tick 2")));
+			assert.equal(widgets.at(-1), undefined);
+			const lastStatus = statuses.at(-1);
+			assert.ok(lastStatus?.includes("AGY:native") && !lastStatus.includes("后台任务"));
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });

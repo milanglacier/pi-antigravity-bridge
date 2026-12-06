@@ -23,6 +23,7 @@ export const AGY_MIRROR_TOOL_NAMES = [
 	"agy_bash",
 	"agy_search",
 	"agy_subagent",
+	"agy_task",
 	"agy_tool",
 ] as const;
 
@@ -43,6 +44,10 @@ export interface AgyMirrorToolDetails {
 	command?: string;
 	query?: string;
 	agentRole?: string;
+	action?: string;
+	taskId?: string;
+	logPath?: string;
+	detached?: boolean;
 	diffs?: AgyDiffPayload[];
 	status?: string;
 }
@@ -284,6 +289,26 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 						"subagent";
 					return new Text(
 						`${theme.fg("toolTitle", theme.bold("subagent"))} ${theme.fg("accent", role)}${duration}`,
+						0,
+						0,
+					);
+				}
+				case "agy_task": {
+					const command =
+						typeof args?.command === "string" ? args.command.trim() : "";
+					const action =
+						typeof args?.action === "string" ? args.action.trim() : "";
+					const taskId =
+						typeof args?.taskId === "string" ? args.taskId.trim() : "";
+					const label = command
+						? command
+						: action
+							? taskId
+								? `${action} ${taskId}`
+								: action
+							: title || "task";
+					return new Text(
+						`${theme.fg("toolTitle", theme.bold("task"))} ${theme.fg("toolTitle", label)}${duration}`,
 						0,
 						0,
 					);

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-06
+
+### Fixed
+
+- 修复 `hybrid` 与 `agy-tools` 模式下 Antigravity 原生命令输出混入 `gh` 等命令行加载动画字符的问题。
+- 修复 Antigravity 后台任务在 Pi 中静默运行的问题：后台命令的启动、运行状态、任务日志位置与结束结果均在 Pi 中可见，任务结束后的 Antigravity 汇报不再丢失。
+- 修复 Antigravity 任务管理工具（`manage_task`）被误判为终端命令的问题。
+
 ## [0.1.21] - 2026-12-06
 
 ### Fixed

@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SystemMessage, Tool } from "@earendil-works/pi-ai";
@@ -30,10 +31,343 @@ import {
 import { filterToolsForHostMcpBridge } from "../src/mcp/pi-mcp-forwarder.ts";
 import { validateToolArguments } from "../src/mcp/schema-validator.ts";
 import { buildInlineStdioShimCommand } from "../src/mcp/stdio-shim.ts";
+import {
+	AgyBackgroundTaskTracker,
+	lookupBackgroundTaskDetails,
+	readTaskLogLastLine,
+} from "../src/session/background-tasks.ts";
 import { prepareCustomizationMount } from "../src/session/customization-mounter.ts";
-import { AgyTurnMirrorBroker, classifyAgyToolCall } from "../src/tools/agy-mirror-tools.ts";
+import {
+	AgyTurnMirrorBroker,
+	classifyAgyToolCall,
+	isBackgroundCommandInput,
+	stripTerminalSpinnerFrames,
+	type DetachedMirrorCall,
+} from "../src/tools/agy-mirror-tools.ts";
 import { getMirrorToolRenderers } from "../src/tools/agy-renderers.ts";
+import {
+	formatBackgroundTaskFinishedNotice,
+	formatBackgroundTaskWidgetLines,
+	formatDetachedAgentMessageNotice,
+} from "../src/ui/background-tasks.ts";
 import { ToolActivationController } from "../src/ui/commands.ts";
+
+function encodeVarint(value: number): Buffer {
+	const bytes: number[] = [];
+	let rest = value;
+	do {
+		let byte = rest & 0x7f;
+		rest >>>= 7;
+		if (rest > 0) byte |= 0x80;
+		bytes.push(byte);
+	} while (rest > 0);
+	return Buffer.from(bytes);
+}
+
+function encodeStringField(tag: number, value: string): Buffer {
+	const body = Buffer.from(value, "utf8");
+	return Buffer.concat([Buffer.from([tag]), encodeVarint(body.length), body]);
+}
+
+describe("AGY 后台任务镜像、跟踪与任务信息还原", () => {
+	it("manage_task 与守护命令归类为 agy_task，普通命令与异步通知命令保持 agy_bash", () => {
+		const managed = classifyAgyToolCall({
+			name: "manage_task",
+			title: "Run manage_task",
+			kind: "other",
+			rawInput: { Action: "status", TaskId: "sess-1/task-2" },
+		});
+		assert.equal(managed.mirrorToolName, "agy_task");
+		assert.equal(managed.arguments.action, "status");
+		assert.equal(managed.arguments.taskId, "sess-1/task-2");
+
+		const daemon = classifyAgyToolCall({
+			name: "run_command",
+			title: "bash -c 'tick'",
+			kind: "execute",
+			rawInput: { CommandLine: "bash -c 'tick'", IsDaemon: true, WaitMsBeforeAsync: 1000 },
+		});
+		assert.equal(daemon.mirrorToolName, "agy_task");
+		assert.equal(daemon.arguments.command, "bash -c 'tick'");
+
+		const normal = classifyAgyToolCall({
+			name: "run_command",
+			title: "ls",
+			kind: "execute",
+			rawInput: { CommandLine: "ls", WaitMsBeforeAsync: 5000 },
+		});
+		assert.equal(normal.mirrorToolName, "agy_bash");
+
+		const asyncNotify = classifyAgyToolCall({
+			name: "run_command",
+			title: "wait",
+			kind: "execute",
+			rawInput: { CommandLine: "wait", WaitMsBeforeAsync: 10000, NotificationTimeoutSeconds: 90 },
+		});
+		assert.equal(asyncNotify.mirrorToolName, "agy_bash");
+
+		assert.equal(isBackgroundCommandInput({ IsDaemon: true }), true);
+		assert.equal(isBackgroundCommandInput({ NotificationTimeoutSeconds: 90 }), true);
+		assert.equal(isBackgroundCommandInput({ WaitMsBeforeAsync: 5000 }), false);
+		assert.equal(isBackgroundCommandInput(undefined), false);
+	});
+
+	it("守护命令在模型继续后转入后台：上报跟踪并在任务信息回填后结算镜像结果", async () => {
+		const broker = new AgyTurnMirrorBroker();
+		const detached: DetachedMirrorCall[][] = [];
+		broker.setDetachedCallListener((_sessionId, calls) => detached.push(calls));
+
+		broker.registerOrUpdateCall("sess-bg", {
+			toolCallId: "tc-bg-1",
+			name: "run_command",
+			title: "bash -c 'tick'",
+			kind: "execute",
+			status: "in_progress",
+			rawInput: { CommandLine: "bash -c 'tick'", IsDaemon: true },
+		});
+		const pending = broker.executeMirrorCall(
+			"tc-bg-1",
+			undefined,
+			undefined,
+			{} as ExtensionContext,
+		);
+
+		broker.completePendingCallsImplicitly("sess-bg");
+		assert.deepEqual(detached, [
+			[{ toolCallId: "tc-bg-1", command: "bash -c 'tick'", daemon: true }],
+		]);
+
+		broker.attachBackgroundTaskInfo("tc-bg-1", {
+			taskId: "sess-bg/task-7",
+			logPath: "/tmp/task-7.log",
+		});
+		const result = await pending;
+		assert.deepEqual(result.content, [
+			{
+				type: "text",
+				text: "后台任务已启动\n命令：bash -c 'tick'\n任务 ID：sess-bg/task-7\n日志：/tmp/task-7.log",
+			},
+		]);
+		assert.equal(result.details?.detached, true);
+		assert.equal(result.details?.taskId, "sess-bg/task-7");
+		assert.equal(result.details?.logPath, "/tmp/task-7.log");
+	});
+
+	it("守护命令先于 execute 到达隐式完结时仍等待任务信息回填；普通命令按完成结算且不进入后台", async () => {
+		const broker = new AgyTurnMirrorBroker();
+		const detached: DetachedMirrorCall[][] = [];
+		broker.setDetachedCallListener((_sessionId, calls) => detached.push(calls));
+
+		broker.registerOrUpdateCall("sess-bg", {
+			toolCallId: "tc-bg-2",
+			name: "run_command",
+			title: "sleep 30",
+			kind: "execute",
+			status: "in_progress",
+			rawInput: { CommandLine: "sleep 30", IsDaemon: true },
+		});
+		broker.completePendingCallsImplicitly("sess-bg");
+		broker.attachBackgroundTaskInfo("tc-bg-2", { taskId: "sess-bg/task-8" });
+		const bgResult = await broker.executeMirrorCall(
+			"tc-bg-2",
+			undefined,
+			undefined,
+			{} as ExtensionContext,
+		);
+		assert.match(
+			bgResult.content[0]?.type === "text" ? bgResult.content[0].text : "",
+			/后台任务已启动\n命令：sleep 30\n任务 ID：sess-bg\/task-8/,
+		);
+
+		broker.registerOrUpdateCall("sess-bg", {
+			toolCallId: "tc-fg-1",
+			name: "run_command",
+			title: "ls",
+			kind: "execute",
+			status: "in_progress",
+			rawInput: { CommandLine: "ls" },
+		});
+		broker.completePendingCallsImplicitly("sess-bg");
+		const fgResult = await broker.executeMirrorCall(
+			"tc-fg-1",
+			undefined,
+			undefined,
+			{} as ExtensionContext,
+		);
+		assert.deepEqual(fgResult.content, []);
+		assert.equal(fgResult.details?.status, "completed");
+		assert.equal(detached.length, 1);
+	});
+
+	it("按 toolCallId 从本地只读会话库还原任务 ID 与日志路径", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-bg-lookup-"));
+		try {
+			const conversationsDir = path.join(root, ".gemini", "antigravity-cli", "conversations");
+			fs.mkdirSync(conversationsDir, { recursive: true });
+			const logPath = path.join(root, "brain", "task-3.log");
+			const db = new DatabaseSync(path.join(conversationsDir, "sess-lookup.db"));
+			db.exec(
+				"CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, metadata blob, task_details blob, step_payload blob)",
+			);
+			db.prepare(
+				"INSERT INTO steps (idx, step_type, status, metadata, task_details) VALUES (?, 132, 2, ?, ?)",
+			).run(
+				0,
+				Buffer.from("call:bg_lookup_1", "utf8"),
+				Buffer.concat([
+					encodeStringField(0x0a, "sess-lookup/task-3"),
+					encodeStringField(0x12, pathToFileURL(logPath).href),
+					Buffer.from([0x40, 0x01]),
+				]),
+			);
+			db.close();
+
+			const cfg: BridgeConfig = {
+				...DEFAULT_BRIDGE_CONFIG,
+				geminiDir: path.join(root, ".gemini"),
+				appDataDirName: "antigravity-cli",
+			};
+			assert.deepEqual(
+				await lookupBackgroundTaskDetails(cfg, "sess-lookup", "bg_lookup_1"),
+				{ taskId: "sess-lookup/task-3", logPath },
+			);
+			assert.equal(
+				await lookupBackgroundTaskDetails(cfg, "sess-lookup", "bg_missing"),
+				undefined,
+			);
+			assert.equal(
+				await lookupBackgroundTaskDetails(cfg, "sess-missing", "bg_lookup_1"),
+				undefined,
+			);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("跟踪器吸收迟到终态、识别 manage_task kill 并生成挂件与通知文案", () => {
+		const tracker = new AgyBackgroundTaskTracker();
+		tracker.register(
+			"sess-bg",
+			{ toolCallId: "tc-1", command: "node scripts/dev.mjs up", daemon: true },
+			1_000,
+		);
+		tracker.attachDetails("sess-bg", "tc-1", {
+			taskId: "sess-bg/task-5",
+			logPath: "/tmp/task-5.log",
+		});
+		assert.equal(tracker.has("sess-bg", "tc-1"), true);
+
+		const widget = formatBackgroundTaskWidgetLines(tracker.listRunning(), 66_000, () => "tick 3");
+		assert.deepEqual(widget, [
+			"后台任务 1 个运行中",
+			"● node scripts/dev.mjs up · 1m05s",
+			"  tick 3",
+		]);
+
+		const finished = tracker.applyToolCallUpdate("sess-bg", {
+			sessionUpdate: "tool_call_update",
+			toolCallId: "tc-1",
+			status: "completed",
+			rawOutput: {
+				output: "Command exited with code 0.\n\nCommand output:\ntick 1\ntick 2\n",
+				exit_code: 0,
+			},
+		});
+		assert.ok(finished);
+		assert.equal(finished.exitCode, 0);
+		assert.equal(finished.lastOutputLine, "tick 2");
+		assert.equal(tracker.has("sess-bg", "tc-1"), false);
+		assert.equal(formatBackgroundTaskWidgetLines(tracker.listRunning(), 66_000, () => undefined), undefined);
+		assert.deepEqual(formatBackgroundTaskFinishedNotice(finished), {
+			message: "后台任务已结束（退出码 0）：node scripts/dev.mjs up\ntick 2",
+			level: "info",
+		});
+
+		tracker.register("sess-bg", { toolCallId: "tc-2", command: "npm run dev", daemon: true });
+		tracker.attachDetails("sess-bg", "tc-2", { taskId: "sess-bg/task-6" });
+		const killed = tracker.markKilledByTaskId("sess-bg", {
+			sessionUpdate: "tool_call_update",
+			toolCallId: "tc-manage-1",
+			name: "manage_task",
+			status: "completed",
+			rawInput: { Action: "kill", TaskId: "sess-bg/task-6" },
+		});
+		assert.ok(killed);
+		assert.equal(killed.terminated, true);
+		assert.equal(formatBackgroundTaskFinishedNotice(killed).message, "后台任务已终止：npm run dev");
+		assert.equal(tracker.listRunning().length, 0);
+
+		const failed = tracker.register("sess-bg", { toolCallId: "tc-3", command: "make build", daemon: false });
+		tracker.applyToolCallUpdate("sess-bg", {
+			sessionUpdate: "tool_call_update",
+			toolCallId: "tc-3",
+			status: "failed",
+			content: [{ type: "content", content: { type: "text", text: "Command exited with code 2." } }],
+		});
+		assert.equal(formatBackgroundTaskFinishedNotice(failed).level, "error");
+		assert.equal(formatBackgroundTaskFinishedNotice(failed).message, "后台任务失败（退出码 2）：make build");
+
+		assert.equal(formatDetachedAgentMessageNotice("  后台命令已结束  "), "Antigravity：后台命令已结束");
+		assert.equal(formatDetachedAgentMessageNotice("   "), undefined);
+	});
+
+	it("读取任务日志末尾最后一行非空输出并忽略控制序列", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-bg-log-"));
+		try {
+			const logPath = path.join(root, "task.log");
+			fs.writeFileSync(logPath, "line 1\n\u001b[32mline 2\u001b[0m\n\n", "utf8");
+			assert.equal(readTaskLogLastLine(logPath), "line 2");
+			assert.equal(readTaskLogLastLine(path.join(root, "missing.log")), undefined);
+			assert.equal(readTaskLogLastLine(undefined), undefined);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("AGY 原生命令输出清洗", () => {
+	it("移除 gh 加载动画并保留命令状态、真实输出及退出码", async () => {
+		const noisyOutput =
+			"Created At: 2026-12-06T11:31:30+08:00\n" +
+			"Completed At: 2026-12-06T11:31:32+08:00\n" +
+			"Command exited with code 0.\n\nCommand output:\n" +
+			"\r\r⣾\r\r⣽\r\r⣻\r\r⢿\r\r⡿\r\r⣟\r\r⣯\r\r⣷\r" +
+			"STATUS  TITLE\r\n✓       Release\r\n";
+		const expectedOutput =
+			"Created At: 2026-12-06T11:31:30+08:00\n" +
+			"Completed At: 2026-12-06T11:31:32+08:00\n" +
+			"Command exited with code 0.\n\nCommand output:\n" +
+			"STATUS  TITLE\r\n✓       Release\r\n";
+
+		assert.equal(stripTerminalSpinnerFrames(noisyOutput), expectedOutput);
+
+		const broker = new AgyTurnMirrorBroker();
+		broker.registerOrUpdateCall("sess-spinner", {
+			toolCallId: "tc-spinner-1",
+			kind: "execute",
+			title: "gh run list",
+			rawInput: { CommandLine: "gh run list" },
+			status: "completed",
+			content: [{ type: "content", content: { type: "text", text: noisyOutput } }],
+		});
+		const result = await broker.executeMirrorCall(
+			"tc-spinner-1",
+			undefined,
+			undefined,
+			{} as ExtensionContext,
+		);
+		assert.deepEqual(result.content, [{ type: "text", text: expectedOutput }]);
+	});
+
+	it("支持换行分隔及带 ANSI 颜色的动画帧，同时保留普通回车和独立盲文输出", () => {
+		assert.equal(
+			stripTerminalSpinnerFrames("before\n\u001b[32m⣾\u001b[0m\n⣽\nafter"),
+			"before\nafter",
+		);
+		assert.equal(stripTerminalSpinnerFrames("10%\r20%\r100%"), "10%\r20%\r100%");
+		assert.equal(stripTerminalSpinnerFrames("独立盲文：\n⣾"), "独立盲文：\n⣾");
+	});
+});
 
 describe("MCP 工具参数 JSON Schema 预校验", () => {
 	const editSchema = {

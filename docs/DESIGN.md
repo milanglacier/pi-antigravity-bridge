@@ -579,9 +579,12 @@ Pi 1.6.0 内置 MCP 体系（`docs/mcp.md`）默认将 MCP 工具暴露为 `code
 | 文件修改（`kind: "edit"` / 含 `{ type: "diff" }` 内容块） | `agy_edit` | 解析 ACP `tool_call_update` 中的 `{ path, oldText, newText }`，直接渲染 Pi 主题红绿对比 Diff |
 | 文件新建/覆写（`write_file`） | `agy_write` | 展示目标路径与写入行数/语法高亮预览 |
 | 终端命令（`kind: "execute"` / `run_command`） | `agy_bash` | 展示 `$ <command>` 标题，通过 `onUpdate` 实时流式滚动终端输出，错误码标红 |
+| 后台命令与任务管理（`run_command` 且 `IsDaemon: true` / `manage_task`） | `agy_task` | 展示后台命令、任务 ID 与日志路径；运行期间由编辑器上方挂件与状态栏提示，结束后通知 |
 | 搜索与检索（`kind: "search"` / `grep` / `find` / `search_web`） | `agy_search` | 展示查询词、作用域与匹配摘要列表 |
 | 子代理与协作（`invoke_subagent` / `swarm` / `run_workflow`） | `agy_subagent` | 展示子代理角色、模型档位、运行状态与返回摘要 |
 | AGY 侧 MCP 或其他工具 | `agy_tool` | 展示原始工具标题、格式化 JSON 参数与文本/图片输出 |
+
+后台命令（`IsDaemon: true`）与带 `NotificationTimeoutSeconds` 的异步命令在模型继续下一步时仍会运行：镜像工具在隐式完结时结算为“后台运行”，并按 ACP `toolCallId` 从本地只读会话库 `steps.task_details` 还原任务 ID 与日志路径。协调器跟踪这些任务：迟到的 `tool_call_update` 终态不再丢弃，轮次之外到达的 `agent_message_chunk` 转为通知，`manage_task` 的 `kill` 动作同步标记终止。
 
 #### 5.3.2 模式 A 分片同步时序图
 
