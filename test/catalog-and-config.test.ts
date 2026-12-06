@@ -13,8 +13,10 @@ import type { AcpAvailableModel, AcpConfigOption } from "../src/acp/protocol.ts"
 import {
 	aggregateAcpModels,
 	getSeedModels,
+	learnObservedCheckpointCeiling,
 	probeLiveAntigravityCatalog,
 	readCachedCatalog,
+	resolveAgyContextWindow,
 	resolveBuiltinModelCost,
 	resolveSessionModelSelection,
 	writeCachedCatalog,
@@ -474,10 +476,27 @@ describe("双轨模型家族聚合与 Thinking 档位解析", () => {
 		assert.ok(carbon.cost.input > 0 && carbon.cost.output > 0);
 		assert.equal(neon.contextWindow, 512_000);
 		assert.equal(carbon.contextWindow, 512_000);
-		assert.equal(opus.contextWindow, 1_000_000);
+		assert.equal(orch.contextWindow, 512_000);
+		assert.equal(opus.contextWindow, 840_000);
+		assert.equal(gptOss.contextWindow, 80_000);
 		assert.deepEqual(orch.cost, carbon.cost);
 		assert.ok(opus.cost.input > 0 && opus.cost.output > 0 && opus.cost.cacheWrite > 0);
 		assert.ok(gptOss.cost.input > 0 && gptOss.cost.output > 0);
+
+		// 全系模型 Checkpointer 水位对齐（含 gemini-4-hydrogen / argon / 3.8-flash / 2.5-flash / claude-5-5 / gpt-oss）
+		assert.equal(resolveAgyContextWindow("gemini-4-hydrogen", 1_048_576), 512_000);
+		assert.equal(resolveAgyContextWindow("gemini-4-hydrogen-xhigh", 1_048_576), 512_000);
+		assert.equal(resolveAgyContextWindow("gemini-4-argon", 1_048_576), 512_000);
+		assert.equal(resolveAgyContextWindow("gemini-3.8-flash", 1_048_576), 256_000);
+		assert.equal(resolveAgyContextWindow("gemini-2.5-flash", 1_048_576), 128_000);
+		assert.equal(resolveAgyContextWindow("claude-sonnet-5-5", 1_000_000), 840_000);
+		assert.equal(resolveAgyContextWindow("gpt-oss-120b-medium", 131_072), 80_000);
+
+		// 运行时 Checkpointer 水位自适应学习：已对齐模型不因正常 514k 触发误缩，未知未来模型按 16k 边界精准学习
+		assert.equal(learnObservedCheckpointCeiling("gemini-4-hydrogen", 513_971, 512_000, true), undefined);
+		assert.equal(resolveAgyContextWindow("gemini-4-hydrogen", 1_048_576), 512_000);
+		assert.equal(learnObservedCheckpointCeiling("gemini-future-omega", 513_971, 1_048_576, true), 512_000);
+		assert.equal(resolveAgyContextWindow("gemini-future-omega-high", 1_048_576), 512_000);
 
 		// 支持 -thinking 尾缀与 -preview 自动映射，以及未知模型安全回退零费用
 		const claudeThinkingCost = resolveBuiltinModelCost("claude-opus-4-6-thinking");
@@ -491,12 +510,14 @@ describe("双轨模型家族聚合与 Thinking 档位解析", () => {
 			cacheWrite: 0,
 		});
 
-		// 种子模型均具备有效价格
-		for (const seed of getSeedModels()) {
+		// 种子模型均具备有效价格与对齐后的 Checkpointer 窗口（含 gemini-4-hydrogen）
+		const seeds = getSeedModels();
+		assert.equal(seeds.find((s) => s.id === "gemini-4-hydrogen")?.contextWindow, 512_000);
+		for (const seed of seeds) {
 			assert.ok(seed.cost.input > 0 && seed.cost.output > 0, `种子模型 ${seed.id} 应具备非零价格`);
 		}
 
-		// 旧缓存可能同时携带早期的零价格和 1M 窗口。
+		// 旧缓存可能同时携带早期的零价格和 1M 窗口（包含 gemini-4-hydrogen）
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-cost-hydrate-"));
 		try {
 			const isolatedEnv: NodeJS.ProcessEnv = { PI_CODING_AGENT_DIR: tmpRoot };
@@ -510,14 +531,24 @@ describe("双轨模型家族聚合与 Thinking 档位解析", () => {
 							contextWindow: 1_048_576,
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 						},
+						{
+							...neon,
+							id: "gemini-4-hydrogen",
+							name: "Gemini 4 Hydrogen",
+							contextWindow: 1_048_576,
+						},
 					],
-					modelEfforts: { "gemini-4-neon": ["low", "medium", "high", "xhigh"] },
+					modelEfforts: {
+						"gemini-4-neon": ["low", "medium", "high", "xhigh"],
+						"gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+					},
 				},
 				isolatedEnv,
 			);
 			const hydrated = readCachedCatalog(isolatedEnv);
 			assert.ok(hydrated);
 			assert.equal(hydrated.models[0].contextWindow, 512_000);
+			assert.equal(hydrated.models[1].contextWindow, 512_000);
 			assert.equal(hydrated.models[0].cost.input, neon.cost.input);
 			assert.equal(hydrated.models[0].cost.output, neon.cost.output);
 			assert.equal(hydrated.models[0].cost.cacheRead, neon.cost.cacheRead);

@@ -20,13 +20,18 @@ import {
 	cloneTemplateSqliteConversationWithPreload,
 	createPreloadedSqliteConversation,
 	findBranchAnchorForHistory,
+	findLatestBackendCheckpointForHistory,
 	forkSqliteConversationAtCheckpoint,
 	hasValidAgentMetadataBlob,
+	parseCheckpointStepSummary,
 	parseGenMetadataUpstreamRequest,
 	parseStepMetadataGenerationUsage,
 	parseStepPayloadPlannedToolCount,
+	readCurrentMaxSqliteCheckpointStepIdx,
 	readCurrentMaxSqliteGenIdx,
 	readCurrentMaxSqliteStepIdx,
+	readLatestSqliteCheckpointStep,
+	readSqliteCheckpointSummaryAtStep,
 	readSqliteUpstreamRequestsSince,
 	readSqliteGenerationUsagesSince,
 	waitForSqliteToolStepsSettled,
@@ -1342,6 +1347,179 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 			} finally {
 				clearTimeout(flipTimer);
 			}
+		} finally {
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("解析只读 SQLite step_type=23 CHECKPOINT 摘要与触发水位、匹配分支边界并支持 priorSummary 与小窗口预算约束", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-ckpt23-unit-"));
+		try {
+			const cfg: BridgeConfig = {
+				...DEFAULT_BRIDGE_CONFIG,
+				geminiDir: path.join(tmpRoot, ".gemini"),
+			};
+			const convDir = path.join(cfg.geminiDir, cfg.appDataDirName, "conversations");
+			fs.mkdirSync(convDir, { recursive: true });
+			const sid = "33334444-5555-6666-7777-888899990000";
+			const dbPath = path.join(convDir, `${sid}.db`);
+			const db = new DatabaseSync(dbPath);
+			db.exec(
+				"CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, status integer NOT NULL, step_payload blob, metadata blob);",
+			);
+
+			const encodeVarint = (n: number): number[] => {
+				const out: number[] = [];
+				let v = n;
+				while (v >= 0x80) {
+					out.push((v & 0x7f) | 0x80);
+					v = Math.floor(v / 128);
+				}
+				out.push(v);
+				return out;
+			};
+			const makeCkptPayload = (summaryText: string) => {
+				const textBuf = Buffer.from(summaryText, "utf8");
+				const f5 = Buffer.concat([
+					Buffer.from([...encodeVarint((5 << 3) | 2), ...encodeVarint(textBuf.length)]),
+					textBuf,
+				]);
+				return Buffer.concat([
+					Buffer.from([...encodeVarint((30 << 3) | 2), ...encodeVarint(f5.length)]),
+					f5,
+				]);
+			};
+			const makeUsageMeta = (inp: number, cacheRead: number, outp: number) => {
+				const inner = Buffer.from([
+					...encodeVarint((2 << 3) | 0),
+					...encodeVarint(inp),
+					...encodeVarint((3 << 3) | 0),
+					...encodeVarint(outp),
+					...encodeVarint((5 << 3) | 0),
+					...encodeVarint(cacheRead),
+				]);
+				return Buffer.from([...encodeVarint((9 << 3) | 2), ...encodeVarint(inner.length), ...inner]);
+			};
+
+			const summaryText = "<summary>\nRESUMING MY OWN TASK: finished root cause investigation.\n</summary>";
+			assert.equal(parseCheckpointStepSummary(makeCkptPayload(summaryText)), summaryText);
+
+			// idx=10: 成功完成的 CHECKPOINT (status=3)，触发水位 514,000；idx=12: 失败的 CHECKPOINT (status=5) 必须被忽略
+			db.prepare("INSERT INTO steps VALUES (10, 23, 3, ?, ?)").run(
+				makeCkptPayload(summaryText),
+				makeUsageMeta(5_170, 508_830, 5_700),
+			);
+			db.prepare("INSERT INTO steps VALUES (12, 23, 5, ?, ?)").run(
+				makeCkptPayload("FAILED_CHECKPOINT_SHOULD_IGNORE"),
+				makeUsageMeta(1_000, 1_000, 100),
+			);
+			db.close();
+
+			assert.equal(await readCurrentMaxSqliteCheckpointStepIdx(cfg, sid), 10);
+			const latest = await readLatestSqliteCheckpointStep(cfg, sid, -1);
+			assert.ok(latest);
+			assert.equal(latest.stepIdx, 10);
+			assert.equal(latest.summary, summaryText);
+			assert.equal(latest.triggerPromptTokens, 514_000);
+			assert.equal(await readLatestSqliteCheckpointStep(cfg, sid, 10), undefined);
+			assert.equal(await readSqliteCheckpointSummaryAtStep(cfg, sid, 10), summaryText);
+			assert.equal(await readSqliteCheckpointSummaryAtStep(cfg, sid, 12), undefined);
+
+			// 验证分支锚点查找跨 mountDigest / toolMode 依然可以命中有效 backendCheckpoint
+			const u1: UserMessage = { role: "user", content: "old msg 1", timestamp: 1 };
+			const a1: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "old reply 1" }],
+				api: "antigravity-acp",
+				provider: "antigravity",
+				model: "gemini-4-hydrogen",
+				usage: convertAcpUsageToPiUsage(),
+				stopReason: "stop",
+				timestamp: 2,
+			};
+			const u2: UserMessage = { role: "user", content: "post checkpoint msg", timestamp: 3 };
+			const branchEntries: SessionEntry[] = [
+				{
+					type: "custom",
+					id: "c1",
+					parentId: null,
+					timestamp: "2026-12-06T00:00:00Z",
+					customType: AGY_SESSION_ANCHOR_CUSTOM_TYPE,
+					data: {
+						version: 1,
+						agySessionId: sid,
+						toolMode: "agy-tools",
+						transcriptDigest: computeTranscriptDigest([u1, a1]),
+						messageCount: 2,
+						mountDigest: "old-mount-digest",
+						toolsDigest: "",
+						backendCheckpoint: {
+							stepIdx: 10,
+							messageCount: 2,
+							transcriptDigest: computeTranscriptDigest([u1, a1]),
+						},
+					},
+				},
+			];
+			const foundCkpt = findLatestBackendCheckpointForHistory({
+				branchEntries,
+				priorMessages: [u1, a1, u2],
+				config: cfg,
+			});
+			assert.ok(foundCkpt);
+			assert.equal(foundCkpt.agySessionId, sid);
+			assert.equal(foundCkpt.checkpoint.stepIdx, 10);
+			assert.equal(foundCkpt.checkpoint.messageCount, 2);
+
+			// 验证 priorSummary 注入（即使仅剩末尾新用户消息也进入 <conversation-checkpoint>）
+			const summaryOnlyPlan = buildFreshReplayPlan({
+				visibleMessages: [u2],
+				priorSummary: { text: summaryText, coveredMessageCount: 2 },
+				maxContextWindowTokens: 512_000,
+			});
+			assert.equal(summaryOnlyPlan.preloadedTurns.length, 0);
+			const summaryOnlyJoined = summaryOnlyPlan.finalPromptBlocks
+				.map((b) => (b.type === "text" ? b.text : ""))
+				.join("\n");
+			assert.ok(summaryOnlyJoined.includes("RESUMING MY OWN TASK"));
+			assert.ok(summaryOnlyJoined.includes("post checkpoint msg"));
+
+			// 验证小窗口模型（如 gpt-oss-120b-medium 80k）与显式 maxTotalHistoryTokens 双向严守预算，不再虚抬至 200k*60%=120k
+			const mediumHistory: (UserMessage | AssistantMessage)[] = [];
+			for (let i = 0; i < 30; i++) {
+				mediumHistory.push({
+					role: "user",
+					content: `SMALL_WIN_TURN_${i}: ${"a1b2c3d4 ".repeat(400)}`,
+					timestamp: i * 2 + 1,
+				});
+				mediumHistory.push({
+					...a1,
+					content: [{ type: "text", text: `SMALL_WIN_REPLY_${i}: ${"x9y8z7w6 ".repeat(400)}` }],
+					timestamp: i * 2 + 2,
+				});
+			}
+			const smallWinPlan = buildFreshReplayPlan({
+				visibleMessages: [...mediumHistory, { role: "user", content: "TAIL_Q", timestamp: 999 }],
+				maxContextWindowTokens: 80_000,
+			});
+			const smallWinPreloadTokens = smallWinPlan.preloadedTurns.reduce(
+				(sum, t) => sum + estimateStepTokens(t.userText),
+				0,
+			);
+			assert.ok(
+				smallWinPreloadTokens <= 54_000,
+				`80k 模型多步预注入历史应严守 ~48k 预算内，实际估算=${smallWinPreloadTokens}`,
+			);
+			assert.ok(smallWinPlan.omittedMessageCount > 0, "超出 80k 窗口 60% 预算的早期历史必须省略");
+
+			const tightForkPlan = buildFreshReplayPlan({
+				visibleMessages: [...mediumHistory.slice(-10), { role: "user", content: "FORK_TAIL", timestamp: 999 }],
+				maxContextWindowTokens: 512_000,
+				maxTotalHistoryTokens: 10_000,
+			});
+			assert.equal(tightForkPlan.preloadedTurns.length, 0, "显式 10k 预算在单步容量内无需 SQLite 预注入");
+			const tightMeasured = measurePromptBlocksSize(tightForkPlan.finalPromptBlocks);
+			assert.ok(tightMeasured.tokens <= 12_000, `单步分支应严格遵守显式 maxTotalHistoryTokens，实际=${tightMeasured.tokens}`);
 		} finally {
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}

@@ -105,7 +105,7 @@ const QUOTA_ERROR_TEXT_PATTERN =
 	/(?:RESOURCE_EXHAUSTED|\bcode\s*429\b|\bHTTP\s*429\b|(?<![a-z0-9])429(?![a-z0-9])|quota\s+(?:reached|exceeded|exhausted)|individual\s+quota|exhausted\s+your\s+capacity|usage\s+limit\s+(?:reached|exceeded)|rate[_\s-]?limit|too\s+many\s+requests)/i;
 
 const AUTH_ERROR_TEXT_PATTERN =
-	/(?:authentication\s+required|not\s+logged\s+into\s+antigravity|oauth\s+session\s+expired|token\s+(?:expired|revoked|invalid)|invalid_grant|unauthenticated|\bHTTP\s*401\b|\bcode\s*401\b|error\s+getting\s+token\s+source)/i;
+	/(?:authentication\s+required|not\s+logged\s+into\s+antigravity|oauth\s+session\s+expired|token\s+(?:expired|revoked|invalid)|invalid_grant|unauthenticated|\bHTTP\s*401\b|\bcode\s*401\b|error\s+getting\s+token\s+source|service\s+has\s+been\s+disabled(?:\s+in\s+this\s+account)?|account\s+(?:has\s+been\s+)?(?:disabled|suspended)|violation\s+of\s+terms\s+of\s+service)/i;
 
 /** 判断错误文本是否属于配额耗尽 / 限流错误 */
 export function isQuotaErrorMessage(message: string): boolean {

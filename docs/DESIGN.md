@@ -750,15 +750,18 @@ stateDiagram-v2
 
 若采用全局固定常数（如统一锁死 240K/256K），既会浪费 512K/840K/1M 大模型的可用窗口，又会超出 80K/128K 小模型的真实上限。因此本设计采用 **“按模型真实窗口声明 + 实时 `size` 动态校准 + 双端无损协同”** 方案：
 
-1. **按模型独立声明窗口并动态对齐 `usage_update.size`**：
-   - 模型目录按各模型家族真实规格分别设置初始 `contextWindow`（如 Gemini 4 系列 512K/1M、Claude 5.5 系列 1M、`gpt-oss-120b-medium` 131K），不设全局一刀切上限。
-   - 会话运行期间记录 `usage_update.size` 所报告的后端容量。Gemini 4 Neon 和 Carbon 的回放与 Pi 自动压缩使用该容量和 512,000 tokens 中较小的值，避免恢复时直接接近 AGY 原生 Checkpointer 水位。`/agy status` 仍显示后端实际报告的容量和占用。
+1. **按模型独立声明 Checkpointer 有效窗口并支持运行时自适应收窄**：
+   - 模型目录按 AGY 各模型族已核实的 Checkpointer 水位设置有效 `contextWindow`（Gemini 4 全系含 Neon / Carbon / Hydrogen / Argon 与 Orchestrator 为 512,000；Gemini 3.8 Flash 为 256,000；Gemini 2.5 Flash 为 128,000；Claude Opus/Sonnet 5.5 默认变体为 840,000；GPT-OSS 120B 为 80,000），旧版缓存自动校准，`/agy status` 仍保留并展示后端实际报告的原始容量和占用。
+   - 若未来新模型或服务端动态变体在显著低于当前 `contextWindow` 的水位提前触发 `step_type = 23`（CHECKPOINT），桥接层从其只读 SQLite `metadata` 解析真实触发提示词总量并按 16K 边界保守取整，动态收窄当前进程内该模型的有效窗口，使 Pi 自动压缩与重放预算即时对齐。
 2. **手动 `/compact` 与 Pi 自动压缩触发时的会话轮换**：
    - 无论当前上下文长度是多少，只要用户手动输入 `/compact`（或上下文达到该模型的 `contextWindow - reserveTokens` 触发 Pi 自动压缩），均执行 Pi 原生压缩管线（`session_before_compact` → 生成摘要 → `session_compact`）。
    - 扩展监听到 `session_compact` 后，立即调用 `session/close` 关闭旧 `agySessionId`；下一轮请求自动通过 `session/new` 开启新 ACP 会话并发送 Pi 生成的压缩摘要与保留的近期消息，前后端上下文同步归零轻装继续。
-3. **AGY 后端先行自动压缩时的透明兼容**：
-   - 若某个模型在服务端配置的 Checkpointer 水位低于其对外报告的 `contextWindow`（例如对外报告 1M 但在 512K 先触发了 AGY 内部 Checkpointer），AGY 会在其后端会话内自动将早期步骤压缩为 7 段式 Continuation Checkpoint 并正常继续响应，**不会报错或中断对话**，同时 Pi 本地的 `.jsonl` 历史仍完整保留原始记录。
-   - 协调器通过监测同一 `agySessionId` 连续两轮 `usage_update.used` 的大幅回落（骤降超过 30%）识别后端自动压缩，在状态栏更新实际后端占用比例并给出轻量非阻塞提示。
+3. **AGY 后端原生 Checkpointer、热会话中断续接与防反膨胀重建协同**：
+   - 协调器除监测 `usage_update.used` 大幅回落外，在本地 SQLite 逐代记账时直接只读探测已完成的 `step_type = 23, status = 3`（CHECKPOINT）步骤，精确提取 `CortexStepCheckpoint.summary`（field 30 → field 5）并记录压缩覆盖的 Pi 消息边界（同步写入会话锚点 `backendCheckpoint`）。单步与末步 `Usage.totalTokens` 优先以本地 SQLite 精确单代生成总量（`input + cacheRead + cacheWrite + output`）为准，避免异步滞后的 `usage_update` 污染窗口显示。
+   - 多步工具循环中途遭遇 `Esc` 中断（无论处于流式输出还是工具执行期）或服务端报错时，保留中断前已同步前缀（`inTurnSyncedPrefix` / `failedTurnSyncedPrefix`），后续追问原地复用原热会话并按需补发中断前已完成的未送达宿主工具结果，避免误拆已压缩的轻量热会话退化为全量历史重放。
+   - 当因规则变更、跨重启或异常被迫走分叉（路径 2）或新建重建（路径 3）时：路径 2 严格从模型窗口 72% 目标上限中扣减锚点已有 `usedTokens`（不足 16K 余量或已有更新的 `backendCheckpoint` 时跳过旧分叉）；路径 3 优先从内存或分支锚点复用最近有效 `step_type = 23` 原生摘要并仅重放压缩后的增量消息，阻断上下文从低水位跳回 500K 再被反复压缩的震荡环路。
+   - 当 `pi-traffic-optimization` 归档仅发生在已被后端 Checkpointer 压缩的旧前缀时，跳过无效瘦身重建以保护后端热缓存。
+   - 流式行首软错误拦截器同步识别账号/服务停用告警（如 `⚠ This service has been disabled in this account...`）并作为 `error` 终止，防止写入 `input=0, totalTokens=36` 正常回复污染上下文水位并在切账号后自动热重载。
 
 ---
 

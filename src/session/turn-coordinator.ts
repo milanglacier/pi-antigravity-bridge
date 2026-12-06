@@ -39,6 +39,7 @@ import type {
 } from "../acp/protocol.ts";
 import {
 	ANTIGRAVITY_PROVIDER_ID,
+	learnObservedCheckpointCeiling,
 	normalizeReportedContextWindow,
 	recordObservedContextWindow,
 	removeEmptyProbeSessionFiles,
@@ -73,17 +74,22 @@ import {
 import {
 	AGY_SESSION_ANCHOR_CUSTOM_TYPE,
 	type AgySessionAnchor,
+	type BackendCheckpointAnchor,
 	type SqliteUpstreamRequestSnapshot,
 	appendPreloadedTurnsToSqliteConversation,
 	captureSqliteCheckpoint,
 	cloneTemplateSqliteConversationWithPreload,
 	findBranchAnchorForHistory,
+	findLatestBackendCheckpointForHistory,
 	forkSqliteConversationAtCheckpoint,
 	hasIncompleteSqliteConversationSchema,
 	hasLocalConversationDb,
 	hasValidAgentMetadataBlob,
+	readCurrentMaxSqliteCheckpointStepIdx,
 	readCurrentMaxSqliteGenIdx,
 	readCurrentMaxSqliteStepIdx,
+	readLatestSqliteCheckpointStep,
+	readSqliteCheckpointSummaryAtStep,
 	readSqliteUpstreamRequestsSince,
 	readSqliteGenerationUsagesSince,
 	readSqliteGenerationUsagesSinceWithRetry,
@@ -273,6 +279,24 @@ interface PendingGenSlicePool {
 	windowTotal: number;
 }
 
+interface LiveBackendCheckpointState extends BackendCheckpointAnchor {
+	agySessionId: string;
+	summary?: string;
+}
+
+interface SyncedPrefixMarker {
+	messageCount: number;
+	transcriptDigest: string;
+	/** 若前缀末尾为工具调用步，记录其 toolCallId 集合供中断后精确校验后续工具结果归属 */
+	lastAssistantToolCallIds?: readonly string[];
+}
+
+interface IncrementalContinuationMatch {
+	blocks: AcpPromptBlock[];
+	matchedPrefixCount: number;
+	resumedFromFailedPrefix: boolean;
+}
+
 interface ManagedSessionLedger {
 	piSessionKey: string;
 	agySessionId: string;
@@ -302,7 +326,11 @@ interface ManagedSessionLedger {
 	/** 当前 AGY 会话实际承载的 `pi-traffic-optimization` 归档投影指纹与计数 */
 	syncedProjectionDigest: string;
 	syncedProjectedCount: number;
+	/** 最近一次后端 Checkpointer 之后活跃区段内已同步的归档投影计数（用于避免压缩前旧归档触发无效反膨胀重建） */
+	syncedPostCheckpointProjectedCount: number;
 	usedTokens?: number;
+	/** 本段压缩周期内观测到的峰值上下文占用（用于无 metadata 时的 Checkpointer 触发水位兜底推断） */
+	peakUsedTokens?: number;
 	windowSize?: number;
 	/** 当前会话已进入后端 Prompt Cache 的前缀 Token 水位（供无本地库回退路径估算缓存命中率） */
 	cachedPrefixTokens: number;
@@ -310,6 +338,8 @@ interface ManagedSessionLedger {
 	lastObservedCacheRatio?: number;
 	/** 本地 SQLite `steps` 表已消费至的最大 `idx`（仅对大于该水位的 `step_type=15` 新生成记账） */
 	lastConsumedStepIdx: number;
+	/** 本地 SQLite `steps` 表已观测至的最大 `step_type=23`（CHECKPOINT）步索引 */
+	lastObservedCheckpointStepIdx: number;
 	/** 本地 SQLite `gen_metadata` 表已上报上游流量快照的最大 `idx`（防顺序工具切片重复计费） */
 	lastReportedUpstreamGenIdx: number;
 	/** 单次模型生成内含多个顺序工具调用时的整数守恒分摊池（消除后续子步 0 提示词造成的缓存命中率闪烁） */
@@ -318,6 +348,8 @@ interface ManagedSessionLedger {
 	steeringCutInPending?: boolean;
 	tier?: AcpTierInfo;
 	backendCompactedRecently?: boolean;
+	/** 当前会话最新观测到的后端原生 Checkpointer 边界及摘要缓存 */
+	backendCheckpoint?: LiveBackendCheckpointState;
 	parkedCalls: Map<string, ParkedToolCall>;
 	detachedCallIds: Set<string>;
 	/** 记录已确认为宿主 MCP 宣告的 ACP `toolCallId`，防止省略 `title` 的 `tool_call_update` 在 hybrid 下串扰 */
@@ -329,11 +361,10 @@ interface ManagedSessionLedger {
 	authFingerprint: string;
 	/** 是否曾遭遇配额耗尽、认证失效或显式登录/刷新，下一空闲轮次需自动轮换进程并重新加载账号 */
 	authReloadPending?: boolean;
-	/** 最近一次因配额/认证错误中断轮次时，本地 SQLite 轨迹已落盘对应的 Pi 可见消息前缀，供切账号后原地无损续接 */
-	failedTurnSyncedPrefix?: {
-		messageCount: number;
-		transcriptDigest: string;
-	};
+	/** 当前多步工具循环中已由后端推进并同步的中间前缀（工具执行期间按 Esc 中断时自动提升为 `failedTurnSyncedPrefix`） */
+	inTurnSyncedPrefix?: SyncedPrefixMarker;
+	/** 最近一次中断或出错轮次前后端已落盘同步的 Pi 可见消息前缀，供下条消息在同一热会话或切账号重载后无损续接 */
+	failedTurnSyncedPrefix?: SyncedPrefixMarker;
 }
 
 const DEFAULT_SESSION_KEY = "__default_pi_session__";
@@ -363,6 +394,78 @@ function shouldRebuildForProjectionSync(
 		return true;
 	}
 	return false;
+}
+
+/**
+ * 结合后端原生 Checkpointer 边界判断是否需要因 `pi-traffic-optimization` 归档投影重建：
+ * - 若后端已对 `[0, ckpt.messageCount)` 完成压缩，仅检查压缩之后的活跃区段是否发生显著新增归档或优化关闭还原；
+ *   绝不因已压缩进摘要的旧历史被归档而拆毁热会话导致反膨胀或击穿热缓存。
+ */
+function shouldRebuildLedgerForProjectionSync(
+	ledger: ManagedSessionLedger,
+	visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+	matchedPrefixCount: number,
+): boolean {
+	const prefix = visibleMessages.slice(0, matchedPrefixCount);
+	const ckpt = ledger.backendCheckpoint;
+	if (
+		ckpt &&
+		ckpt.messageCount > 0 &&
+		ckpt.messageCount <= matchedPrefixCount &&
+		computeTranscriptDigest(prefix.slice(0, ckpt.messageCount)) === ckpt.transcriptDigest
+	) {
+		const postCkpt = inspectTrafficOptProjectionState(prefix.slice(ckpt.messageCount));
+		const deltaPost = postCkpt.archivedCount - ledger.syncedPostCheckpointProjectedCount;
+		if (deltaPost > 0) {
+			if (deltaPost >= 4) return true;
+			if (typeof ledger.usedTokens === "number" && ledger.usedTokens >= 64_000) return true;
+			return false;
+		}
+		if (
+			ledger.syncedPostCheckpointProjectedCount > 0 &&
+			postCkpt.archivedCount < ledger.syncedPostCheckpointProjectedCount
+		) {
+			return true;
+		}
+		return false;
+	}
+	const prefixProjection = inspectTrafficOptProjectionState(prefix);
+	return shouldRebuildForProjectionSync(
+		ledger.syncedProjectionDigest,
+		ledger.syncedProjectedCount,
+		prefixProjection,
+		ledger.usedTokens,
+	);
+}
+
+function shouldRebuildAnchorForProjectionSync(
+	anchor: AgySessionAnchor,
+	prefixMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+	prefixProjection: TrafficOptProjectionState,
+): boolean {
+	const baseStale = shouldRebuildForProjectionSync(
+		anchor.projectionDigest ?? "",
+		anchor.projectedCount ?? 0,
+		prefixProjection,
+		anchor.usedTokens,
+	);
+	if (!baseStale) {
+		return false;
+	}
+	const ckpt = anchor.backendCheckpoint;
+	if (
+		ckpt &&
+		ckpt.messageCount > 0 &&
+		ckpt.messageCount <= prefixMessages.length &&
+		prefixProjection.archivedCount >= (anchor.projectedCount ?? 0) &&
+		computeTranscriptDigest(prefixMessages.slice(0, ckpt.messageCount)) === ckpt.transcriptDigest
+	) {
+		const postCkpt = inspectTrafficOptProjectionState(prefixMessages.slice(ckpt.messageCount));
+		if (postCkpt.archivedCount === 0) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /**
@@ -539,7 +642,26 @@ export class TurnCoordinator {
 			ledger.syncedTranscriptDigest = computeTranscriptDigest(messagesSnapshot);
 		}
 
+		await this.syncBackendCheckpointIfDetected(
+			ledger,
+			messagesSnapshot,
+			this.activeContext?.model,
+			ledger.usedTokens,
+			true,
+		);
+
 		const dbCheckpoint = await captureSqliteCheckpoint(this.currentConfig, ledger.agySessionId);
+		const persistableBackendCheckpoint: BackendCheckpointAnchor | undefined =
+			ledger.backendCheckpoint &&
+			ledger.backendCheckpoint.agySessionId === ledger.agySessionId &&
+			ledger.backendCheckpoint.messageCount > 0 &&
+			ledger.backendCheckpoint.messageCount <= ledger.syncedMessageCount
+				? {
+						stepIdx: ledger.backendCheckpoint.stepIdx,
+						messageCount: ledger.backendCheckpoint.messageCount,
+						transcriptDigest: ledger.backendCheckpoint.transcriptDigest,
+					}
+				: undefined;
 		const anchor: AgySessionAnchor = {
 			version: 1,
 			agySessionId: ledger.agySessionId,
@@ -555,6 +677,9 @@ export class TurnCoordinator {
 					}
 				: {}),
 			...(typeof ledger.usedTokens === "number" ? { usedTokens: ledger.usedTokens } : {}),
+			...(persistableBackendCheckpoint
+				? { backendCheckpoint: persistableBackendCheckpoint }
+				: {}),
 			dbCheckpoint,
 		};
 
@@ -605,6 +730,9 @@ export class TurnCoordinator {
 	}
 
 	private abortLedgerTurnNonBlocking(ledger: ManagedSessionLedger): void {
+		if (!ledger.initialReplayPending && ledger.inTurnSyncedPrefix) {
+			ledger.failedTurnSyncedPrefix = ledger.inTurnSyncedPrefix;
+		}
 		this.httpMcpBridge.markSessionTurnCancelled(ledger.agySessionId);
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Aborted");
 		for (const [, parked] of ledger.parkedCalls) {
@@ -773,7 +901,10 @@ export class TurnCoordinator {
 					ledger.usedTokens > 64_000 &&
 					update.used < ledger.usedTokens * 0.65
 				) {
+					ledger.peakUsedTokens = Math.max(ledger.peakUsedTokens ?? 0, ledger.usedTokens);
 					ledger.backendCompactedRecently = true;
+				} else {
+					ledger.peakUsedTokens = Math.max(ledger.peakUsedTokens ?? 0, update.used);
 				}
 				ledger.usedTokens = update.used;
 			}
@@ -1017,7 +1148,14 @@ export class TurnCoordinator {
 						providerThinkingLevel: existing.appliedThoughtLevel,
 					});
 					writer.ensureStarted();
-					await this.consumePumpForSingleStep(existing, existing.activePump, writer, model, options);
+					await this.consumePumpForSingleStep(
+						existing,
+						existing.activePump,
+						visibleMessages,
+						writer,
+						model,
+						options,
+					);
 					if (!existing.activePump && existing.parkedCalls.size === 0) {
 						this.recordSyncedTranscript(existing, visibleMessages, writer.message);
 					}
@@ -1047,20 +1185,16 @@ export class TurnCoordinator {
 				}
 				await this.discardWedgedLedger(idleCandidate);
 			} else {
-				const continuationPrompts = this.tryExtractIncrementalUserPrompts(
+				const continuation = this.tryExtractIncrementalUserPrompts(
 					idleCandidate,
 					visibleMessages,
 				);
-				if (continuationPrompts) {
-					const prefixProjection = inspectTrafficOptProjectionState(
-						visibleMessages.slice(0, idleCandidate.syncedMessageCount),
-					);
+				if (continuation) {
 					if (
-						shouldRebuildForProjectionSync(
-							idleCandidate.syncedProjectionDigest,
-							idleCandidate.syncedProjectedCount,
-							prefixProjection,
-							idleCandidate.usedTokens,
+						shouldRebuildLedgerForProjectionSync(
+							idleCandidate,
+							visibleMessages,
+							continuation.matchedPrefixCount,
 						)
 					) {
 						// pi-traffic-optimization 触发批量 GC（或用户关闭优化恢复原文）：在空闲轮次边界重建瘦身/还原后的新 AGY 会话
@@ -1087,6 +1221,26 @@ export class TurnCoordinator {
 						}
 
 						if (authReady) {
+							if (continuation.resumedFromFailedPrefix && !needsAuthReload) {
+								// 上一轮在工具循环中途被用户 Esc 中断或报错：推进已落盘水位，确保后续增量统计纯净且不复用残留取消标志
+								idleCandidate.lastConsumedStepIdx = Math.max(
+									idleCandidate.lastConsumedStepIdx,
+									await readCurrentMaxSqliteStepIdx(
+										this.currentConfig,
+										idleCandidate.agySessionId,
+									),
+								);
+								idleCandidate.lastReportedUpstreamGenIdx = Math.max(
+									idleCandidate.lastReportedUpstreamGenIdx,
+									await readCurrentMaxSqliteGenIdx(
+										this.currentConfig,
+										idleCandidate.agySessionId,
+									),
+								);
+								this.httpMcpBridge.clearSessionCancelled(idleCandidate.agySessionId);
+							}
+
+							const continuationPrompts = continuation.blocks;
 							if (exceedsSafeSingleStepBudget(continuationPrompts)) {
 								// 热会话中单次追问本身超过单步 64k 安全线：只读分叉并预注入前序分片后无缝续接，失败则落入路径 3 全量预注入重建
 								const toolsReady =
@@ -1153,6 +1307,7 @@ export class TurnCoordinator {
 
 		// 3. 会话不存在、工具集/模式变更、归档投影瘦身或历史分支偏离：安全拆解旧会话并按三级状态机重建/恢复
 		const stillExisting = this.ledgers.get(piSessionKey);
+		const previousBackendCheckpoint = stillExisting?.backendCheckpoint;
 		if (stillExisting) {
 			const settled = await this.waitForInFlightPrompt(stillExisting, 1_500, options?.signal);
 			if (!settled) {
@@ -1175,6 +1330,7 @@ export class TurnCoordinator {
 			workspaceContextBlock: mountInfo.workspaceContextBlock,
 			modelContextWindow: model.contextWindow,
 			skipAnchorRestore: skipAnchorRestoreForProjectionSync,
+			previousBackendCheckpoint,
 			signal: options?.signal,
 		});
 
@@ -1225,10 +1381,69 @@ export class TurnCoordinator {
 		return blocks.length > 0 ? blocks : undefined;
 	}
 
+	/**
+	 * 从中断/出错前缀之后的增量片段中提取续接 Prompt：
+	 * - 无工具结果时直接走标准 `extractTrailingUsersFromDelta`；
+	 * - 若用户在工具执行期间按 Esc 中断（前缀末尾为 `assistant(toolUse)`，增量以对应的中止/已完成 `toolResult` 开头，
+	 *   随后跟可选的 `aborted`/`error` assistant 与末尾新用户消息）：
+	 *   仅允许属于该次中断调用的 `toolResult`，自动忽略已由 AGY 自身处理的原生 `agy_*` 镜像结果或 `isError: true` 中止结果，
+	 *   若存在未送达后端的宿主成功工具结果则随新用户消息一并补发，杜绝丢结果与误拆热会话。
+	 */
+	private extractContinuationFromFailedPrefixDelta(
+		delta: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+		lastAssistantToolCallIds?: readonly string[],
+	): AcpPromptBlock[] | undefined {
+		if (!delta.some((m) => m.role === "toolResult")) {
+			return this.extractTrailingUsersFromDelta(delta);
+		}
+		if (!lastAssistantToolCallIds || lastAssistantToolCallIds.length === 0) {
+			return undefined;
+		}
+		const allowedIds = new Set(lastAssistantToolCallIds);
+		let phase: "toolResults" | "failedAssistants" | "trailingUsers" = "toolResults";
+		const unsentOkHostToolResults: ToolResultMessage[] = [];
+		const trailingUsers: UserMessage[] = [];
+
+		for (const msg of delta) {
+			if (msg.role === "toolResult") {
+				if (phase !== "toolResults" || !allowedIds.has(msg.toolCallId)) {
+					return undefined;
+				}
+				if (!msg.isError && !msg.toolName.startsWith("agy_")) {
+					unsentOkHostToolResults.push(msg);
+				}
+				continue;
+			}
+			if (msg.role === "assistant") {
+				if (phase === "trailingUsers") {
+					return undefined;
+				}
+				if (msg.stopReason !== "aborted" && msg.stopReason !== "error") {
+					return undefined;
+				}
+				phase = "failedAssistants";
+				continue;
+			}
+			if (msg.role === "user") {
+				phase = "trailingUsers";
+				trailingUsers.push(msg);
+			}
+		}
+
+		if (trailingUsers.length === 0) {
+			return undefined;
+		}
+		if (unsentOkHostToolResults.length > 0) {
+			return buildDetachedToolResultBlocks(unsentOkHostToolResults, trailingUsers);
+		}
+		const blocks = convertUserMessagesToPromptBlocks(trailingUsers);
+		return blocks.length > 0 ? blocks : undefined;
+	}
+
 	private tryExtractIncrementalUserPrompts(
 		ledger: ManagedSessionLedger,
 		visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
-	): AcpPromptBlock[] | undefined {
+	): IncrementalContinuationMatch | undefined {
 		if (ledger.initialReplayPending) {
 			return undefined;
 		}
@@ -1238,19 +1453,33 @@ export class TurnCoordinator {
 				const delta = visibleMessages.slice(ledger.syncedMessageCount);
 				const extracted = this.extractTrailingUsersFromDelta(delta);
 				if (extracted) {
-					return extracted;
+					return {
+						blocks: extracted,
+						matchedPrefixCount: ledger.syncedMessageCount,
+						resumedFromFailedPrefix: false,
+					};
 				}
 			}
 		}
 
-		// 若上一轮在执行若干工具步后因 429 配额耗尽/认证失效中断，AGY 本地 SQLite 轨迹已落盘这些已完成工具步；
-		// 校验失败前前缀一致后提取末尾新增用户消息（如"继续"），使账号热重载后可直接原地 session/resume 无损续接。
+		// 若上一轮在执行若干工具步后因按 Esc 中断、429 配额耗尽或服务端报错结束，AGY 会话已保留中断前全部工具进度；
+		// 校验中断前前缀一致后提取末尾新增用户消息，直接在原热会话（或切账号重载后的同会话）无损续接，避免重建触发历史重放膨胀。
 		const failedPrefix = ledger.failedTurnSyncedPrefix;
 		if (failedPrefix && visibleMessages.length > failedPrefix.messageCount) {
 			const prefix = visibleMessages.slice(0, failedPrefix.messageCount);
 			if (computeTranscriptDigest(prefix) === failedPrefix.transcriptDigest) {
 				const delta = visibleMessages.slice(failedPrefix.messageCount);
-				return this.extractTrailingUsersFromDelta(delta);
+				const extracted = this.extractContinuationFromFailedPrefixDelta(
+					delta,
+					failedPrefix.lastAssistantToolCallIds,
+				);
+				if (extracted) {
+					return {
+						blocks: extracted,
+						matchedPrefixCount: failedPrefix.messageCount,
+						resumedFromFailedPrefix: true,
+					};
+				}
 			}
 		}
 
@@ -1360,12 +1589,17 @@ export class TurnCoordinator {
 			ledger.toolsDigest = toolsDigest;
 			ledger.authFingerprint = freshConn.authFingerprint;
 			ledger.authReloadPending = false;
+			ledger.inTurnSyncedPrefix = undefined;
 			ledger.failedTurnSyncedPrefix = undefined;
 			ledger.cachedPrefixTokens = 0;
 			ledger.pendingGenSlicePool = undefined;
 			ledger.lastConsumedStepIdx = Math.max(
 				ledger.lastConsumedStepIdx,
 				await readCurrentMaxSqliteStepIdx(this.currentConfig, ledger.agySessionId),
+			);
+			ledger.lastObservedCheckpointStepIdx = Math.max(
+				ledger.lastObservedCheckpointStepIdx,
+				await readCurrentMaxSqliteCheckpointStepIdx(this.currentConfig, ledger.agySessionId),
 			);
 			ledger.lastReportedUpstreamGenIdx = Math.max(
 				ledger.lastReportedUpstreamGenIdx,
@@ -1584,6 +1818,16 @@ export class TurnCoordinator {
 				this.currentConfig,
 				resumed.sessionId,
 			);
+			ledger.lastObservedCheckpointStepIdx = await readCurrentMaxSqliteCheckpointStepIdx(
+				this.currentConfig,
+				resumed.sessionId,
+			);
+			if (ledger.backendCheckpoint) {
+				ledger.backendCheckpoint = {
+					...ledger.backendCheckpoint,
+					agySessionId: resumed.sessionId,
+				};
+			}
 			ledger.lastReportedUpstreamGenIdx = await readCurrentMaxSqliteGenIdx(
 				this.currentConfig,
 				resumed.sessionId,
@@ -1672,6 +1916,10 @@ export class TurnCoordinator {
 			ledger.lastConsumedStepIdx = Math.max(
 				ledger.lastConsumedStepIdx,
 				await readCurrentMaxSqliteStepIdx(this.currentConfig, ledger.agySessionId),
+			);
+			ledger.lastObservedCheckpointStepIdx = Math.max(
+				ledger.lastObservedCheckpointStepIdx,
+				await readCurrentMaxSqliteCheckpointStepIdx(this.currentConfig, ledger.agySessionId),
 			);
 			return true;
 		} catch {
@@ -1785,6 +2033,7 @@ export class TurnCoordinator {
 					additionalDirectories: mountInfo.additionalDirectories,
 					workspaceContextBlock: mountInfo.workspaceContextBlock,
 					modelContextWindow: model.contextWindow,
+					previousBackendCheckpoint: ledger.backendCheckpoint,
 					signal: options?.signal,
 				});
 				await this.executePromptOnLedger(
@@ -1866,6 +2115,7 @@ export class TurnCoordinator {
 					additionalDirectories: mountInfo.additionalDirectories,
 					workspaceContextBlock: mountInfo.workspaceContextBlock,
 					modelContextWindow: model.contextWindow,
+					previousBackendCheckpoint: ledger.backendCheckpoint,
 					signal: options?.signal,
 				});
 				await this.executePromptOnLedger(
@@ -1899,6 +2149,7 @@ export class TurnCoordinator {
 					additionalDirectories: mountInfo.additionalDirectories,
 					workspaceContextBlock: mountInfo.workspaceContextBlock,
 					modelContextWindow: model.contextWindow,
+					previousBackendCheckpoint: ledger.backendCheckpoint,
 					signal: options?.signal,
 				});
 				await this.executePromptOnLedger(
@@ -2115,6 +2366,7 @@ export class TurnCoordinator {
 					additionalDirectories: mountInfo.additionalDirectories,
 					workspaceContextBlock: mountInfo.workspaceContextBlock,
 					modelContextWindow: model.contextWindow,
+					previousBackendCheckpoint: ledger.backendCheckpoint,
 					signal: options?.signal,
 				});
 				await this.executePromptOnLedger(
@@ -2225,6 +2477,7 @@ export class TurnCoordinator {
 				additionalDirectories: mountInfo.additionalDirectories,
 				workspaceContextBlock: mountInfo.workspaceContextBlock,
 				modelContextWindow: model.contextWindow,
+				previousBackendCheckpoint: ledger.backendCheckpoint,
 				signal: options?.signal,
 			});
 			await this.executePromptOnLedger(
@@ -2278,6 +2531,7 @@ export class TurnCoordinator {
 					additionalDirectories: mountInfo.additionalDirectories,
 					workspaceContextBlock: mountInfo.workspaceContextBlock,
 					modelContextWindow: model.contextWindow,
+					previousBackendCheckpoint: ledger.backendCheckpoint,
 					signal: options?.signal,
 				});
 				await this.executePromptOnLedger(
@@ -2319,7 +2573,7 @@ export class TurnCoordinator {
 		});
 		writer.ensureStarted();
 
-		await this.consumePumpForSingleStep(ledger, pump, writer, model, options);
+		await this.consumePumpForSingleStep(ledger, pump, visibleMessages, writer, model, options);
 		if (!ledger.activePump && ledger.parkedCalls.size === 0) {
 			this.recordSyncedTranscript(ledger, visibleMessages, writer.message);
 		}
@@ -2338,6 +2592,7 @@ export class TurnCoordinator {
 		workspaceContextBlock?: string;
 		modelContextWindow?: number;
 		skipAnchorRestore?: boolean;
+		previousBackendCheckpoint?: LiveBackendCheckpointState;
 		signal?: AbortSignal;
 	}): Promise<{ ledger: ManagedSessionLedger; initialPromptBlocks: AcpPromptBlock[] }> {
 		const conn = await this.processManager.acquire(
@@ -2452,6 +2707,33 @@ export class TurnCoordinator {
 
 			const priorProjection = inspectTrafficOptProjectionState(priorHistory);
 			const branchEntries = this.activeContext?.sessionManager?.getBranch?.() ?? [];
+			let reusableBackendCheckpoint: LiveBackendCheckpointState | undefined;
+			const prevCkpt = params.previousBackendCheckpoint;
+			if (
+				prevCkpt &&
+				prevCkpt.messageCount > 0 &&
+				prevCkpt.messageCount <= priorHistory.length &&
+				computeTranscriptDigest(priorHistory.slice(0, prevCkpt.messageCount)) ===
+					prevCkpt.transcriptDigest
+			) {
+				reusableBackendCheckpoint = prevCkpt;
+			}
+			const branchCkpt = findLatestBackendCheckpointForHistory({
+				branchEntries,
+				priorMessages: priorHistory,
+				config: this.currentConfig,
+			});
+			if (
+				branchCkpt &&
+				(!reusableBackendCheckpoint ||
+					branchCkpt.checkpoint.messageCount > reusableBackendCheckpoint.messageCount)
+			) {
+				reusableBackendCheckpoint = {
+					agySessionId: branchCkpt.agySessionId,
+					...branchCkpt.checkpoint,
+				};
+			}
+
 			let anchorMatch =
 				!params.skipAnchorRestore && priorHistory.length > 0 && pendingUserMessages.length > 0
 					? findBranchAnchorForHistory({
@@ -2487,6 +2769,8 @@ export class TurnCoordinator {
 			let priorHistoryRestored = false;
 			let syncedProjectionDigest = priorProjection.projectionDigest;
 			let syncedProjectedCount = priorProjection.archivedCount;
+			let restoredBackendCheckpoint: LiveBackendCheckpointState | undefined;
+			let restoredUsedTokens: number | undefined;
 
 			if (anchorMatch.kind === "exact" && conn.capabilities?.sessionCapabilities?.resume) {
 				const { anchor } = anchorMatch;
@@ -2519,12 +2803,7 @@ export class TurnCoordinator {
 			if (
 				anchorMatch.kind === "exact" &&
 				conn.capabilities?.sessionCapabilities?.resume &&
-				!shouldRebuildForProjectionSync(
-					anchorMatch.anchor.projectionDigest ?? "",
-					anchorMatch.anchor.projectedCount ?? 0,
-					priorProjection,
-					anchorMatch.anchor.usedTokens,
-				)
+				!shouldRebuildAnchorForProjectionSync(anchorMatch.anchor, priorHistory, priorProjection)
 			) {
 				const pendingBlocks = convertUserMessagesToPromptBlocks(pendingUserMessages);
 				const pendingPlan = buildPromptBlocksPreloadPlan(pendingBlocks, {
@@ -2565,6 +2844,13 @@ export class TurnCoordinator {
 								appliedPreloadedTurns = pendingPlan.preloadedTurns;
 								syncedProjectionDigest = anchorMatch.anchor.projectionDigest ?? "";
 								syncedProjectedCount = anchorMatch.anchor.projectedCount ?? 0;
+								restoredUsedTokens = anchorMatch.anchor.usedTokens;
+								if (anchorMatch.anchor.backendCheckpoint) {
+									restoredBackendCheckpoint = {
+										agySessionId: sessionInfo.sessionId,
+										...anchorMatch.anchor.backendCheckpoint,
+									};
+								}
 							} catch (error) {
 								sessionInfo = undefined;
 								removeEmptyProbeSessionFiles(this.currentConfig, forkedId);
@@ -2594,6 +2880,13 @@ export class TurnCoordinator {
 						priorHistoryRestored = true;
 						syncedProjectionDigest = anchorMatch.anchor.projectionDigest ?? "";
 						syncedProjectedCount = anchorMatch.anchor.projectedCount ?? 0;
+						restoredUsedTokens = anchorMatch.anchor.usedTokens;
+						if (anchorMatch.anchor.backendCheckpoint) {
+							restoredBackendCheckpoint = {
+								agySessionId: sessionInfo.sessionId,
+								...anchorMatch.anchor.backendCheckpoint,
+							};
+						}
 					} catch (error) {
 						sessionInfo = undefined;
 						if (params.signal?.aborted) {
@@ -2603,7 +2896,7 @@ export class TurnCoordinator {
 				}
 			}
 
-			// 路径 2：命中历史中间锚点且锚点前缀未落后于新一轮归档 GC -> 只读 VACUUM INTO 快照分叉截断 + 按需预注入超长增量 + session/resume
+			// 路径 2：命中历史中间锚点且锚点前缀未落后于新一轮归档 GC 或更新的后端 Checkpointer -> 只读 VACUUM INTO 快照分叉截断 + 扣减已有占用的预算重放 + session/resume
 			if (
 				!sessionInfo &&
 				!params.signal?.aborted &&
@@ -2611,16 +2904,40 @@ export class TurnCoordinator {
 				anchorMatch.anchor.dbCheckpoint &&
 				conn.capabilities?.sessionCapabilities?.resume
 			) {
-				const forkPrefixProjection = inspectTrafficOptProjectionState(
-					priorHistory.slice(0, anchorMatch.anchor.messageCount),
-				);
-				const forkStaleByProjection = shouldRebuildForProjectionSync(
-					anchorMatch.anchor.projectionDigest ?? "",
-					anchorMatch.anchor.projectedCount ?? 0,
+				const forkPrefixMessages = priorHistory.slice(0, anchorMatch.anchor.messageCount);
+				const forkPrefixProjection = inspectTrafficOptProjectionState(forkPrefixMessages);
+				const forkStaleByProjection = shouldRebuildAnchorForProjectionSync(
+					anchorMatch.anchor,
+					forkPrefixMessages,
 					forkPrefixProjection,
-					anchorMatch.anchor.usedTokens,
 				);
-				if (!forkStaleByProjection) {
+				const forkSupersededByBackendCheckpoint = Boolean(
+					reusableBackendCheckpoint &&
+						reusableBackendCheckpoint.messageCount > anchorMatch.anchor.messageCount,
+				);
+				const hasForkHistoryToReplay = anchorMatch.anchor.messageCount < priorHistory.length;
+				const effectiveWindow = Math.max(32_000, params.modelContextWindow ?? 200_000);
+				const anchorUsed = anchorMatch.anchor.usedTokens ?? 0;
+				let forkMaxTotalHistoryTokens: number | undefined;
+				let forkWouldOverflowCeiling = false;
+				if (hasForkHistoryToReplay && anchorUsed > 0) {
+					const remainingHeadroom = Math.floor(effectiveWindow * 0.72) - anchorUsed;
+					if (remainingHeadroom < 16_000) {
+						// 旧分叉点本身已逼近 Checkpointer 触发线，再叠加增量历史会立即撞线，跳过该旧分叉交由路径 3 按窗口预算重建
+						forkWouldOverflowCeiling = true;
+					} else {
+						forkMaxTotalHistoryTokens = Math.min(
+							Math.floor(effectiveWindow * 0.6),
+							remainingHeadroom,
+						);
+					}
+				}
+
+				if (
+					!forkStaleByProjection &&
+					!forkSupersededByBackendCheckpoint &&
+					!forkWouldOverflowCeiling
+				) {
 					const forkedId = await forkSqliteConversationAtCheckpoint(
 						this.currentConfig,
 						anchorMatch.anchor.agySessionId,
@@ -2633,6 +2950,7 @@ export class TurnCoordinator {
 						const forkPlan = buildFreshReplayPlan({
 							visibleMessages: remainingAfterFork,
 							maxContextWindowTokens: params.modelContextWindow,
+							maxTotalHistoryTokens: forkMaxTotalHistoryTokens,
 						});
 
 						let forkPromptBlocks = forkPlan.finalPromptBlocks;
@@ -2675,6 +2993,17 @@ export class TurnCoordinator {
 								syncedProjectionDigest = anchorMatch.anchor.projectionDigest ?? "";
 								syncedProjectedCount = anchorMatch.anchor.projectedCount ?? 0;
 							}
+							restoredUsedTokens = anchorMatch.anchor.usedTokens;
+							if (
+								anchorMatch.anchor.backendCheckpoint &&
+								anchorMatch.anchor.backendCheckpoint.stepIdx <
+									anchorMatch.anchor.dbCheckpoint.steps
+							) {
+								restoredBackendCheckpoint = {
+									agySessionId: sessionInfo.sessionId,
+									...anchorMatch.anchor.backendCheckpoint,
+								};
+							}
 						} catch (error) {
 							sessionInfo = undefined;
 							removeEmptyProbeSessionFiles(this.currentConfig, forkedId);
@@ -2690,11 +3019,33 @@ export class TurnCoordinator {
 				throw new Error("Request aborted by user");
 			}
 
-			// 路径 3：新建会话并重放历史（超出单步 64k 安全线时优先经官方 session/new 模板克隆 + 多步预注入 + session/resume 零额外调用恢复，失败则平滑降级为单步安全重放）
+			// 路径 3：新建会话并重放历史（若分支或旧会话存在有效的 AGY 原生 Checkpointer 摘要，直接复用该摘要 + 压缩后新增消息，防止倒灌几十万 token 旧历史）
 			if (!sessionInfo || !initialPromptBlocks) {
+				let replayMessages = params.visibleMessages;
+				let priorSummaryForReplay: { text: string; coveredMessageCount: number } | undefined;
+				if (reusableBackendCheckpoint) {
+					const summaryText =
+						reusableBackendCheckpoint.summary ??
+						(await readSqliteCheckpointSummaryAtStep(
+							this.currentConfig,
+							reusableBackendCheckpoint.agySessionId,
+							reusableBackendCheckpoint.stepIdx,
+						));
+					if (summaryText) {
+						replayMessages = params.visibleMessages.slice(
+							reusableBackendCheckpoint.messageCount,
+						);
+						priorSummaryForReplay = {
+							text: summaryText,
+							coveredMessageCount: reusableBackendCheckpoint.messageCount,
+						};
+					}
+				}
+
 				const replayPlan = buildFreshReplayPlan({
-					visibleMessages: params.visibleMessages,
+					visibleMessages: replayMessages,
 					workspaceContextBlock: params.workspaceContextBlock,
+					priorSummary: priorSummaryForReplay,
 					maxContextWindowTokens: params.modelContextWindow,
 				});
 
@@ -2759,10 +3110,19 @@ export class TurnCoordinator {
 				this.currentConfig,
 				sessionInfo.sessionId,
 			);
+			const initialMaxCheckpointStepIdx = await readCurrentMaxSqliteCheckpointStepIdx(
+				this.currentConfig,
+				sessionInfo.sessionId,
+			);
 			const initialMaxGenIdx = await readCurrentMaxSqliteGenIdx(
 				this.currentConfig,
 				sessionInfo.sessionId,
 			);
+			const syncedPostCheckpointProjectedCount = restoredBackendCheckpoint
+				? inspectTrafficOptProjectionState(
+						priorHistory.slice(restoredBackendCheckpoint.messageCount),
+					).archivedCount
+				: 0;
 
 			const ledger: ManagedSessionLedger = Object.assign(ledgerDraft, {
 				piSessionKey: params.piSessionKey,
@@ -2785,10 +3145,19 @@ export class TurnCoordinator {
 				syncedTranscriptDigest: computeTranscriptDigest(priorHistory),
 				syncedProjectionDigest,
 				syncedProjectedCount,
+				syncedPostCheckpointProjectedCount,
+				usedTokens: restoredUsedTokens,
+				peakUsedTokens: restoredUsedTokens,
 				cachedPrefixTokens: 0,
 				lastConsumedStepIdx: initialMaxStepIdx,
+				lastObservedCheckpointStepIdx: Math.max(
+					initialMaxCheckpointStepIdx,
+					restoredBackendCheckpoint?.stepIdx ?? -1,
+				),
 				lastReportedUpstreamGenIdx: initialMaxGenIdx,
 				tier,
+				backendCompactedRecently: Boolean(restoredBackendCheckpoint),
+				backendCheckpoint: restoredBackendCheckpoint,
 				parkedCalls: ledgerDraft.parkedCalls!,
 				detachedCallIds: ledgerDraft.detachedCallIds!,
 				hostMcpAnnouncementIds: new Set<string>(),
@@ -3011,7 +3380,14 @@ export class TurnCoordinator {
 
 		writer.ensureStarted();
 
-		await this.consumePumpForSingleStep(ledger, pump, writer, model, options);
+		await this.consumePumpForSingleStep(
+			ledger,
+			pump,
+			visibleMessagesBeforeAssistant,
+			writer,
+			model,
+			options,
+		);
 
 		if (!ledger.activePump && ledger.parkedCalls.size === 0) {
 			this.recordSyncedTranscript(ledger, visibleMessagesBeforeAssistant, writer.message);
@@ -3070,9 +3446,102 @@ export class TurnCoordinator {
 		return true;
 	}
 
+	private recordInTurnToolUseProgress(
+		ledger: ManagedSessionLedger,
+		visibleMessagesBeforeStep: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+		assistantToolUseMessage: AssistantMessage,
+	): void {
+		ledger.initialReplayPending = false;
+		const progressed = [...visibleMessagesBeforeStep, assistantToolUseMessage];
+		const toolCallIds = assistantToolUseMessage.content
+			.filter((b): b is Extract<typeof b, { type: "toolCall" }> => b.type === "toolCall")
+			.map((b) => b.id);
+		ledger.inTurnSyncedPrefix = {
+			messageCount: progressed.length,
+			transcriptDigest: computeTranscriptDigest(progressed),
+			...(toolCallIds.length > 0 ? { lastAssistantToolCallIds: toolCallIds } : {}),
+		};
+	}
+
+	/**
+	 * 只读探测本地 SQLite 是否新落盘了 AGY 原生 `CHECKPOINT`（`step_type = 23`）步骤：
+	 * - 精确记录后端压缩覆盖的 Pi 消息前缀边界及摘要文本（供被迫重建时复用，避免倒灌压缩前旧历史）；
+	 * - 若该模型的实际触发水位显著低于当前有效窗口，动态学习并收窄其有效窗口上限。
+	 */
+	private async syncBackendCheckpointIfDetected(
+		ledger: ManagedSessionLedger,
+		visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[] | undefined,
+		model: Model<Api> | undefined,
+		currentUsageTokens: number | undefined,
+		forceCheck = false,
+	): Promise<void> {
+		if (!forceCheck && !hasLocalConversationDb(this.currentConfig, ledger.agySessionId)) {
+			return;
+		}
+		const ckptStep = await readLatestSqliteCheckpointStep(
+			this.currentConfig,
+			ledger.agySessionId,
+			ledger.lastObservedCheckpointStepIdx,
+		);
+		if (!ckptStep || ckptStep.stepIdx <= ledger.lastObservedCheckpointStepIdx) {
+			return;
+		}
+		ledger.lastObservedCheckpointStepIdx = ckptStep.stepIdx;
+		ledger.backendCompactedRecently = true;
+
+		if (visibleMessages && visibleMessages.length > 0) {
+			ledger.backendCheckpoint = {
+				agySessionId: ledger.agySessionId,
+				stepIdx: ckptStep.stepIdx,
+				messageCount: visibleMessages.length,
+				transcriptDigest: computeTranscriptDigest(visibleMessages),
+				summary: ckptStep.summary,
+			};
+			ledger.syncedPostCheckpointProjectedCount = 0;
+		}
+
+		const triggerTokens = ckptStep.triggerPromptTokens ?? ledger.peakUsedTokens;
+		const isAuthoritative = ckptStep.triggerPromptTokens !== undefined;
+		if (model && triggerTokens !== undefined) {
+			const learned = learnObservedCheckpointCeiling(
+				model.id,
+				triggerTokens,
+				model.contextWindow,
+				isAuthoritative,
+			);
+			if (learned !== undefined) {
+				model.contextWindow = resolveAgyContextWindow(model.id, model.contextWindow);
+				const activeModel = this.activeContext?.model;
+				if (
+					activeModel &&
+					activeModel.provider === ANTIGRAVITY_PROVIDER_ID &&
+					activeModel.id === model.id
+				) {
+					activeModel.contextWindow = resolveAgyContextWindow(
+						activeModel.id,
+						activeModel.contextWindow,
+					);
+				}
+			}
+		}
+
+		if (typeof currentUsageTokens === "number" && currentUsageTokens > 0) {
+			ledger.peakUsedTokens = currentUsageTokens;
+		} else {
+			ledger.peakUsedTokens = undefined;
+		}
+
+		updateAntigravityStatusBar(
+			this.activeContext,
+			this.currentConfig,
+			this.getTelemetrySnapshot(ledger.piSessionKey),
+		);
+	}
+
 	private async consumePumpForSingleStep(
 		ledger: ManagedSessionLedger,
 		pump: ActiveTurnPump,
+		visibleMessagesBeforeStep: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
 		writer: StepStreamWriter,
 		model: Model<Api>,
 		options?: SimpleStreamOptions,
@@ -3116,14 +3585,19 @@ export class TurnCoordinator {
 				if (update.sessionUpdate === "agent_message_chunk") {
 					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
 					if (update.content.type === "text") {
-						const { quotaError } = writer.appendTextDelta(update.content.text);
-						if (quotaError) {
+						const { quotaError, accountError } = writer.appendTextDelta(update.content.text);
+						if (quotaError || accountError) {
 							this.markAuthReloadRequired(ledger);
 							await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
-								status: 429,
+								status: quotaError ? 429 : 403,
 							});
 							abortCurrentTurnSync();
-							writer.fail("error", `Antigravity quota exceeded (429): ${quotaError}`);
+							writer.fail(
+								"error",
+								quotaError
+									? `Antigravity quota exceeded (429): ${quotaError}`
+									: `Antigravity account/service error: ${accountError}`,
+							);
 							return;
 						}
 					}
@@ -3176,11 +3650,18 @@ export class TurnCoordinator {
 						return;
 					}
 
-					const mirrorUsage = await this.buildIntermediateStepUsage(ledger, pump, writer);
+					const mirrorUsage = await this.buildIntermediateStepUsage(
+						ledger,
+						pump,
+						writer,
+						visibleMessagesBeforeStep,
+						model,
+					);
 					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 						status: 200,
 					});
 					writer.finishWithToolUse(mirrorUsage);
+					this.recordInTurnToolUseProgress(ledger, visibleMessagesBeforeStep, writer.message);
 					return;
 				}
 
@@ -3247,11 +3728,18 @@ export class TurnCoordinator {
 					return;
 				}
 
-				const mcpUsage = await this.buildIntermediateStepUsage(ledger, pump, writer);
+				const mcpUsage = await this.buildIntermediateStepUsage(
+					ledger,
+					pump,
+					writer,
+					visibleMessagesBeforeStep,
+					model,
+				);
 				await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 					status: 200,
 				});
 				writer.finishWithToolUse(mcpUsage);
+				this.recordInTurnToolUseProgress(ledger, visibleMessagesBeforeStep, writer.message);
 				return;
 			}
 
@@ -3323,17 +3811,24 @@ export class TurnCoordinator {
 					pump,
 					writer,
 					item.response.usage,
+					visibleMessagesBeforeStep,
+					model,
 				);
 				await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 					status: 200,
 				});
-				const { quotaError } = writer.finishTurn(
+				const { quotaError, accountError } = writer.finishTurn(
 					item.response.stopReason,
 					calibratedUsage,
 				);
-				if (quotaError) {
+				if (quotaError || accountError) {
 					this.markAuthReloadRequired(ledger);
-					writer.fail("error", `Antigravity quota exceeded (429): ${quotaError}`);
+					writer.fail(
+						"error",
+						quotaError
+							? `Antigravity quota exceeded (429): ${quotaError}`
+							: `Antigravity account/service error: ${accountError}`,
+					);
 				}
 				return;
 			}
@@ -3512,6 +4007,8 @@ export class TurnCoordinator {
 		ledger: ManagedSessionLedger,
 		pump: ActiveTurnPump,
 		writer: StepStreamWriter,
+		visibleMessagesBeforeStep?: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+		model?: Model<Api>,
 	): Promise<Usage> {
 		const hasPendingSlices =
 			ledger.pendingGenSlicePool !== undefined &&
@@ -3559,10 +4056,21 @@ export class TurnCoordinator {
 				ledger.lastObservedCacheRatio = Math.min(1, Math.max(0, genCacheRead / genPromptSum));
 			}
 
+			// 优先采用本地 SQLite 单次生成精确总量（input + cacheRead + cacheWrite + output），避免被异步乱序到达的旧 usage_update 污染
 			const latestGenWindowTotal = genPromptSum + genOutput;
-			const effectiveWindow = liveWindowUsed > 0 ? liveWindowUsed : latestGenWindowTotal;
+			const effectiveWindow = latestGenWindowTotal > 0 ? latestGenWindowTotal : liveWindowUsed;
 			pump.accountedOutputTokens += genOutput;
-			ledger.cachedPrefixTokens = Math.max(ledger.cachedPrefixTokens, effectiveWindow);
+			ledger.cachedPrefixTokens = effectiveWindow;
+			if (effectiveWindow > 0) {
+				ledger.usedTokens = effectiveWindow;
+				ledger.peakUsedTokens = Math.max(ledger.peakUsedTokens ?? 0, effectiveWindow);
+			}
+			await this.syncBackendCheckpointIfDetected(
+				ledger,
+				visibleMessagesBeforeStep,
+				model,
+				effectiveWindow,
+			);
 
 			const emittedToolCount = Math.max(
 				1,
@@ -3646,7 +4154,7 @@ export class TurnCoordinator {
 				pool.cacheWrite -= takeCw;
 				pool.output -= takeOut;
 				pool.remainingSlices -= 1;
-				const win = liveWindowUsed > 0 ? liveWindowUsed : pool.windowTotal;
+				const win = pool.windowTotal > 0 ? pool.windowTotal : liveWindowUsed;
 				if (pool.remainingSlices <= 0) {
 					ledger.pendingGenSlicePool = undefined;
 				}
@@ -3737,6 +4245,8 @@ export class TurnCoordinator {
 		pump: ActiveTurnPump,
 		writer: StepStreamWriter,
 		acpUsage?: AcpPromptUsage,
+		visibleMessagesBeforeStep?: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+		model?: Model<Api>,
 	): Promise<Usage> {
 		const raw = convertAcpUsageToPiUsage(acpUsage);
 		const rawPromptTotal = raw.input + raw.cacheRead + raw.cacheWrite;
@@ -3768,8 +4278,19 @@ export class TurnCoordinator {
 				);
 			}
 			const latestGenWindowTotal = promptSum + lastGen.outputTokens;
-			const effectiveWindow = liveWindowUsed ?? latestGenWindowTotal;
+			const effectiveWindow =
+				latestGenWindowTotal > 0 ? latestGenWindowTotal : (liveWindowUsed ?? 0);
 			ledger.cachedPrefixTokens = effectiveWindow;
+			if (effectiveWindow > 0) {
+				ledger.usedTokens = effectiveWindow;
+				ledger.peakUsedTokens = Math.max(ledger.peakUsedTokens ?? 0, effectiveWindow);
+			}
+			await this.syncBackendCheckpointIfDetected(
+				ledger,
+				visibleMessagesBeforeStep,
+				model,
+				effectiveWindow,
+			);
 
 			const hasThought = lastGen.thoughtTokens !== undefined;
 			return {
@@ -3793,7 +4314,7 @@ export class TurnCoordinator {
 					output: carry.output,
 					cacheRead: carry.cacheRead,
 					cacheWrite: carry.cacheWrite,
-					totalTokens: liveWindowUsed ?? carry.windowTotal,
+					totalTokens: carry.windowTotal > 0 ? carry.windowTotal : (liveWindowUsed ?? 0),
 					cost: raw.cost,
 				};
 			}
@@ -3888,29 +4409,37 @@ export class TurnCoordinator {
 		priorMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
 		finalAssistantMessage: AssistantMessage,
 	): void {
+		// 中间 toolUse 步的同步进度已由 recordInTurnToolUseProgress 单独维护；
+		// 即使在 finishWithToolUse 后毫秒级收到 Esc 中断清空了 activePump/parkedCalls，也绝不能把 toolUse 误记为完结轮次并抹掉 failedTurnSyncedPrefix。
+		if (finalAssistantMessage.stopReason === "toolUse") {
+			return;
+		}
 		if (
 			finalAssistantMessage.stopReason === "error" ||
 			finalAssistantMessage.stopReason === "aborted"
 		) {
-			// 若本轮因 429 配额耗尽/认证失效中断（且非首轮历史重放失败），记录出错前已落盘同步的消息前缀，
-			// 使切账号后输入"继续"时可通过 session/resume 无损保留本轮已完成的全部工具进度。
-			if (
-				finalAssistantMessage.stopReason === "error" &&
-				ledger.authReloadPending &&
-				!ledger.initialReplayPending &&
-				priorMessages.length > 0
-			) {
-				ledger.failedTurnSyncedPrefix = {
-					messageCount: priorMessages.length,
-					transcriptDigest: computeTranscriptDigest(priorMessages),
-				};
+			// 本轮在非首轮重放阶段遭遇用户中断、429 配额耗尽或服务端报错：
+			// 记录中断前已送达并同步的 Pi 可见消息前缀，使下条消息直接复用原热会话（或切账号原地 session/resume），
+			// 避免误拆热会话退化为全量未压缩历史重放。
+			if (!ledger.initialReplayPending && priorMessages.length > 0) {
+				const existingInTurn = ledger.inTurnSyncedPrefix;
+				if (!existingInTurn || priorMessages.length >= existingInTurn.messageCount) {
+					ledger.failedTurnSyncedPrefix = {
+						messageCount: priorMessages.length,
+						transcriptDigest: computeTranscriptDigest(priorMessages),
+					};
+				} else {
+					ledger.failedTurnSyncedPrefix = existingInTurn;
+				}
 			}
+			ledger.inTurnSyncedPrefix = undefined;
 			return;
 		}
 		const full = [...priorMessages, finalAssistantMessage];
 		ledger.initialReplayPending = false;
 		ledger.syncedMessageCount = full.length;
 		ledger.syncedTranscriptDigest = computeTranscriptDigest(full);
+		ledger.inTurnSyncedPrefix = undefined;
 		ledger.failedTurnSyncedPrefix = undefined;
 		ledger.authReloadPending = false;
 	}
@@ -4027,6 +4556,7 @@ export class TurnCoordinator {
 			}
 
 			let detectedQuotaErr: string | undefined;
+			let detectedAccountErr: string | undefined;
 			const unsubscribe = this.registerAuxiliaryUpdateListener(tempSessionId, (update) => {
 				if (update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text") {
 					writer.appendThinkingDelta(update.content.text);
@@ -4034,9 +4564,11 @@ export class TurnCoordinator {
 					update.sessionUpdate === "agent_message_chunk" &&
 					update.content.type === "text"
 				) {
-					const { quotaError } = writer.appendTextDelta(update.content.text);
+					const { quotaError, accountError } = writer.appendTextDelta(update.content.text);
 					if (quotaError) {
 						detectedQuotaErr = quotaError;
+					} else if (accountError) {
+						detectedAccountErr = accountError;
 					}
 				}
 			});
@@ -4118,13 +4650,19 @@ export class TurnCoordinator {
 					}
 					let status = 200;
 					if (detectedQuotaErr) status = 429;
+					else if (detectedAccountErr) status = 403;
 					else if (promptRes.stopReason === "cancelled") status = 499;
 					else if (promptRes.stopReason === "refusal") status = 400;
 					await reportAuxiliaryUpstream(status, [20, 40]);
 
-					if (detectedQuotaErr) {
+					if (detectedQuotaErr || detectedAccountErr) {
 						this.markAuthReloadRequired(undefined, conn);
-						writer.fail("error", `Antigravity quota exceeded (429): ${detectedQuotaErr}`);
+						writer.fail(
+							"error",
+							detectedQuotaErr
+								? `Antigravity quota exceeded (429): ${detectedQuotaErr}`
+								: `Antigravity account/service error: ${detectedAccountErr}`,
+						);
 						return;
 					}
 					if (promptRes.stopReason === "cancelled") {
@@ -4137,10 +4675,18 @@ export class TurnCoordinator {
 					}
 					// 成功结果交回 Pi 前收好临时会话，避免下一次压缩看到尚未清理的快照。
 					await cleanupTempSession();
-					const { quotaError } = writer.finishTurn(promptRes.stopReason, promptRes.usage);
-					if (quotaError) {
+					const { quotaError, accountError } = writer.finishTurn(
+						promptRes.stopReason,
+						promptRes.usage,
+					);
+					if (quotaError || accountError) {
 						this.markAuthReloadRequired(undefined, conn);
-						writer.fail("error", `Antigravity quota exceeded (429): ${quotaError}`);
+						writer.fail(
+							"error",
+							quotaError
+								? `Antigravity quota exceeded (429): ${quotaError}`
+								: `Antigravity account/service error: ${accountError}`,
+						);
 					}
 				} finally {
 					options?.signal?.removeEventListener("abort", onAuxAbort);

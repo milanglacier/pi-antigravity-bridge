@@ -6,11 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import {
 	normalizeContext,
+	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Model,
 	type ToolCall,
+	type UserMessage,
 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
 import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
 import { estimateStepTokens } from "../src/session/reconcile.ts";
@@ -401,6 +403,175 @@ rl.on("line", async (line) => {
         jsonrpc: "2.0",
         method: "session/update",
         params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Counting 1..." } } }
+      });
+      return;
+    }
+
+    if (lastBlockText === "TRIGGER_ABORT_AFTER_TOOL_STREAM" && sess) {
+      sess.inFlightPromptId = msg.id;
+      if (sess.mcpHttp) {
+        const authHeader = sess.mcpHttp.headers?.[0]?.value || "";
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "abort_tool_1", title: "mcp_pi_tools_read" } }
+        });
+        await fetch(sess.mcpHttp.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: authHeader },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 701,
+            method: "tools/call",
+            params: { name: "read", arguments: { path: "abort-check.ts" }, _meta: { "antigravity.google/root_conversation_id": sessionId } }
+          })
+        }).then((r) => r.json()).catch(() => undefined);
+      } else {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "native_abort_bash_1",
+              name: "run_command",
+              title: "bash: ls",
+              kind: "execute",
+              status: "completed"
+            }
+          }
+        });
+      }
+      sess.cancelablePromptId = msg.id;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PARTIAL_AFTER_TOOL " } } }
+      });
+      return;
+    }
+
+    if (lastBlockText === "TRIGGER_ABORT_DURING_CONCURRENT_MCP" && sess?.mcpHttp) {
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      const authHeader = sess.mcpHttp.headers?.[0]?.value || "";
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "conc_abort_1", title: "mcp_pi_tools_read" } }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "conc_abort_2", title: "mcp_pi_tools_bash" } }
+      });
+      void Promise.allSettled([
+        fetch(sess.mcpHttp.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: authHeader },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 702,
+            method: "tools/call",
+            params: { name: "read", arguments: { path: "done-before-esc.ts" }, _meta: { "antigravity.google/root_conversation_id": sessionId } }
+          })
+        }),
+        fetch(sess.mcpHttp.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: authHeader },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 703,
+            method: "tools/call",
+            params: { name: "bash", arguments: { command: "sleep 60" }, _meta: { "antigravity.google/root_conversation_id": sessionId } }
+          })
+        })
+      ]);
+      return;
+    }
+
+    if (lastBlockText === "TRIGGER_NATIVE_CHECKPOINT_CYCLE" && sess) {
+      const convDir = path.join(mockRootDir, ".gemini", "antigravity-cli", "conversations");
+      fs.mkdirSync(convDir, { recursive: true });
+      const dbPath = path.join(convDir, sessionId + ".db");
+      const db = new DatabaseSync(dbPath);
+      db.exec(\`
+        CREATE TABLE IF NOT EXISTS trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer, trajectory_metadata_blob blob);
+        CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, step_payload blob, metadata blob);
+        CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);
+        CREATE TABLE IF NOT EXISTS parent_references (idx integer PRIMARY KEY, data blob);
+      \`);
+      const encV = (n) => {
+        const out = [];
+        let v = n;
+        while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v = Math.floor(v / 128); }
+        out.push(v);
+        return out;
+      };
+      const mkUsage = (inp, cacheRead, outp) => {
+        const inner = Buffer.from([
+          ...encV((2 << 3) | 0), ...encV(inp),
+          ...encV((3 << 3) | 0), ...encV(outp),
+          ...encV((5 << 3) | 0), ...encV(cacheRead)
+        ]);
+        return Buffer.from([...encV((9 << 3) | 2), ...encV(inner.length), ...inner]);
+      };
+      const sumBuf = Buffer.from("<summary>\\nNATIVE_CKPT_SUMMARY_V1: first half solved cleanly.\\n</summary>", "utf8");
+      const f5 = Buffer.concat([Buffer.from([...encV((5 << 3) | 2), ...encV(sumBuf.length)]), sumBuf]);
+      const ckptPayload = Buffer.concat([Buffer.from([...encV((30 << 3) | 2), ...encV(f5.length)]), f5]);
+      const maxRow = db.prepare("SELECT COALESCE(MAX(idx), -1) AS m FROM steps").get();
+      const baseIdx = (typeof maxRow?.m === "number" ? maxRow.m : -1) + 1;
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 23, 3, ?, ?)").run(
+        baseIdx,
+        ckptPayload,
+        mkUsage(5170, 508830, 4000)
+      );
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, NULL, ?)").run(
+        baseIdx + 1,
+        mkUsage(2000, 29500, 500)
+      );
+      db.close();
+
+      // 故意发送过时的 510k usage_update，验证桥接层以 SQLite 精确单代 32k 为准且正确探测 step_type=23
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "usage_update", used: 510000, size: 1048576 } }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CHECKPOINT_STEP_DONE" } } }
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 2000, cachedReadTokens: 29500, outputTokens: 500 } }
+      });
+      return;
+    }
+
+    if (lastBlockText === "TRIGGER_ACCOUNT_DISABLED_WARNING") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "\\n⚠ This service has been disabled in this account for violation of Terms of Service. Please contact your administrator for more information."
+            }
+          }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 0, outputTokens: 36 } }
       });
       return;
     }
@@ -3531,6 +3702,448 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 				.join("");
 			assert.ok(out3.includes("HAS_DETACHED_A=true"), `第 1 个超时工具结果应完整补发: ${out3}`);
 			assert.ok(out3.includes("HAS_DETACHED_B=true"), `被后端连带断连的第 2 个工具结果不得丢失: ${out3}`);
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("多步工具轮次在流式或工具执行期被 Esc 中断后，继续提问原地复用原热会话不触发历史重放跳变且不丢未送达工具结果", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-midturn-abort-"));
+		const binPath = writeMockAgyExecutable(tmpRoot, { seedTemplateDbOnNew: true });
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "pi-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const coord = new TurnCoordinator(
+			createStubPiApi(),
+			new AcpProcessManager(),
+			new AgyTurnMirrorBroker(),
+			cfg,
+		);
+		const tools = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+			},
+			{
+				name: "bash",
+				description: "Run bash",
+				parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+			},
+		];
+
+		try {
+			// 场景 1：工具步完成后在下一段流式输出途中按 Esc 中断（复现 01a248f2 现场），随后发新消息原地续接原热会话
+			const s1Id = "pi-sess-midturn-abort-1";
+			const u0: UserMessage = { role: "user", content: "FOLLOWUP_MSG:先建立基线会话", timestamp: 1 };
+			const a0 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u0] }), { sessionId: s1Id })
+				.result();
+			assert.equal(a0.stopReason, "stop");
+			const origAgySessionId = a0.responseId!;
+
+			const u1: UserMessage = { role: "user", content: "TRIGGER_ABORT_AFTER_TOOL_STREAM", timestamp: 2 };
+			const toolStep = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u0, a0, u1] }), { sessionId: s1Id })
+				.result();
+			assert.equal(toolStep.stopReason, "toolUse");
+			const tc1 = toolStep.content.find((c): c is ToolCall => c.type === "toolCall")!;
+			const tr1 = {
+				role: "toolResult" as const,
+				toolCallId: tc1.id,
+				toolName: "read",
+				content: [{ type: "text" as const, text: "abort-check-content" }],
+				isError: false,
+				timestamp: 3,
+			};
+
+			const ac = new AbortController();
+			const abortedStream = coord.streamSimple(
+				TEST_MODEL,
+				normalizeContext({ tools, messages: [u0, a0, u1, toolStep, tr1] }),
+				{ sessionId: s1Id, signal: ac.signal },
+			);
+			for await (const ev of abortedStream) {
+				if (ev.type === "text_delta") {
+					ac.abort();
+					break;
+				}
+			}
+			const abortedMsg = await abortedStream.result();
+			assert.equal(abortedMsg.stopReason, "aborted");
+
+			let nextPayload: unknown;
+			const u2: UserMessage = { role: "user", content: "FOLLOWUP_MSG:中断后继续追问", timestamp: 4 };
+			const continued = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ tools, messages: [u0, a0, u1, toolStep, tr1, abortedMsg, u2] }),
+					{
+						sessionId: s1Id,
+						onPayload: (payload) => {
+							nextPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(continued.stopReason, "stop");
+			assert.equal(continued.responseId, origAgySessionId, "中断后必须复用原热会话而非拆毁重建");
+			assert.ok(
+				!JSON.stringify(nextPayload).includes("<conversation-checkpoint>"),
+				"原地续接原热会话时不得重放历史检查点",
+			);
+			assert.ok(JSON.stringify(nextPayload).includes("中断后继续追问"));
+
+			// 场景 2：并发双工具执行期间按 Esc 中断（第 1 个已成功、第 2 个被中止），下条消息原地续接并补发第 1 个未送达结果
+			const s2Id = "pi-sess-midturn-abort-2";
+			const bu0: UserMessage = { role: "user", content: "FOLLOWUP_MSG:并发中断基线", timestamp: 10 };
+			const ba0 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [bu0] }), { sessionId: s2Id })
+				.result();
+			const concAgyId = ba0.responseId!;
+
+			const bu1: UserMessage = { role: "user", content: "TRIGGER_ABORT_DURING_CONCURRENT_MCP", timestamp: 11 };
+			const concStep = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [bu0, ba0, bu1] }), { sessionId: s2Id })
+				.result();
+			assert.equal(concStep.stopReason, "toolUse");
+			const concCalls = concStep.content.filter((c): c is ToolCall => c.type === "toolCall");
+			assert.equal(concCalls.length, 2);
+			const readCall = concCalls.find((c) => c.name === "read")!;
+			const bashCall = concCalls.find((c) => c.name === "bash")!;
+
+			// 模拟 Pi 工具执行期按下 Esc：不进入下一轮 streamSimple，直接调用 cancelActiveTurnForPiSession
+			coord.cancelActiveTurnForPiSession(s2Id);
+
+			const okReadRes = {
+				role: "toolResult" as const,
+				toolCallId: readCall.id,
+				toolName: "read",
+				content: [{ type: "text" as const, text: "UNSENT_READ_RESULT_42" }],
+				isError: false,
+				timestamp: 12,
+			};
+			const abortedBashRes = {
+				role: "toolResult" as const,
+				toolCallId: bashCall.id,
+				toolName: "bash",
+				content: [{ type: "text" as const, text: "Tool execution aborted" }],
+				isError: true,
+				timestamp: 13,
+			};
+			const piAbortedPlaceholder: AssistantMessage = {
+				role: "assistant",
+				content: [],
+				api: TEST_MODEL.api,
+				provider: TEST_MODEL.provider,
+				model: TEST_MODEL.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "aborted",
+				errorMessage: "Operation aborted",
+				timestamp: 14,
+			};
+			const bu2: UserMessage = { role: "user", content: "FOLLOWUP_MSG:工具中断后继续", timestamp: 15 };
+
+			let concPayload: unknown;
+			const concContinued = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						tools,
+						messages: [bu0, ba0, bu1, concStep, okReadRes, abortedBashRes, piAbortedPlaceholder, bu2],
+					}),
+					{
+						sessionId: s2Id,
+						onPayload: (payload) => {
+							concPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(concContinued.stopReason, "stop");
+			assert.equal(concContinued.responseId, concAgyId, "工具执行期按 Esc 中断后继续提问必须复用原热会话");
+			assert.ok(
+				JSON.stringify(concPayload).includes("UNSENT_READ_RESULT_42"),
+				"中断前已完成的宿主工具结果应自动补发而非丢失",
+			);
+			assert.ok(
+				!JSON.stringify(concPayload).includes("Tool execution aborted"),
+				"已由后端同步取消的报错工具无需重复补发",
+			);
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("后端触发 step_type=23 Checkpointer 后：以精确 SQLite 用量为准、动态收窄未知 1M 模型窗口并在被迫重建时复用原生摘要不倒灌旧历史", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-ckpt23-"));
+		const binPath = writeMockAgyExecutable(tmpRoot, { seedTemplateDbOnNew: true });
+		const agentsMdPath = path.join(tmpRoot, "AGENTS.md");
+		fs.writeFileSync(agentsMdPath, "# Workspace rule v1\n");
+
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "pi-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const branchEntries: SessionEntry[] = [];
+		const trackingPi = {
+			...createStubPiApi(),
+			appendEntry(customType: string, data: unknown) {
+				branchEntries.push({
+					type: "custom",
+					id: `e-${branchEntries.length + 1}`,
+					parentId: branchEntries.length > 0 ? branchEntries[branchEntries.length - 1].id : null,
+					timestamp: new Date().toISOString(),
+					customType,
+					data,
+				} as SessionEntry);
+			},
+		} as unknown as ExtensionAPI;
+
+		const futureModel: Model<"antigravity-acp"> = {
+			...TEST_MODEL,
+			id: "gemini-future-ckpt-test",
+			name: "Gemini Future Ckpt Test",
+			contextWindow: 1_048_576,
+		};
+		const coord = new TurnCoordinator(
+			trackingPi,
+			new AcpProcessManager(),
+			new AgyTurnMirrorBroker(),
+			cfg,
+		);
+		coord.setActiveContext({
+			cwd: tmpRoot,
+			hasUI: false,
+			isProjectTrusted: () => true,
+			model: futureModel,
+			sessionManager: {
+				getSessionId: () => "pi-sess-ckpt23",
+				getBranch: () => branchEntries,
+			},
+			ui: { setStatus() {}, notify() {} },
+		} as unknown as ExtensionContext);
+
+		try {
+			const makeCtx = (
+				ruleText: string,
+				msgs: Array<UserMessage | AssistantMessage>,
+			) =>
+				normalizeContext({
+					messages: [
+						{
+							role: "system" as const,
+							content: ruleText,
+							sections: {
+								custom_rule: ruleText,
+							},
+							timestamp: 0,
+						},
+						...msgs,
+					],
+				});
+
+			// 第 1 轮：包含大量旧历史标记及 5 张图片，落盘锚点（模拟压缩前高占用锚点）
+			const imgHash = "c".repeat(64);
+			const u1: UserMessage = {
+				role: "user",
+				content: [
+					{ type: "text", text: "FOLLOWUP_MSG:PRE_CKPT_HUGE_MARKER_AAA" },
+					{ type: "image", data: "aW1nMQ==", mimeType: "image/png" },
+					{ type: "image", data: "aW1nMg==", mimeType: "image/png" },
+					{ type: "image", data: "aW1nMw==", mimeType: "image/png" },
+					{ type: "image", data: "aW1nNA==", mimeType: "image/png" },
+					{ type: "image", data: "aW1nNQ==", mimeType: "image/png" },
+				],
+				timestamp: 1,
+			};
+			const a1 = await coord
+				.streamSimple(futureModel, makeCtx("Workspace rule v1", [u1]), {
+					sessionId: "pi-sess-ckpt23",
+				})
+				.result();
+			assert.equal(a1.stopReason, "stop");
+			await coord.persistTurnAnchor([u1, a1], "pi-sess-ckpt23");
+
+			// 第 2 轮：后端触发 step_type=23 CHECKPOINT（触发水位 514k，压缩后单代仅 32k，但异步 usage_update 故意仍停留在过时 510k）
+			const u2: UserMessage = { role: "user", content: "TRIGGER_NATIVE_CHECKPOINT_CYCLE", timestamp: 2 };
+			const a2 = await coord
+				.streamSimple(futureModel, makeCtx("Workspace rule v1", [u1, a1, u2]), {
+					sessionId: "pi-sess-ckpt23",
+				})
+				.result();
+			assert.equal(a2.stopReason, "stop");
+			assert.equal(
+				a2.usage.totalTokens,
+				32_000,
+				"存在本地 SQLite 精确单代记录时应以 32,000 为准，不被过时 510,000 usage_update 污染",
+			);
+			assert.equal(
+				futureModel.contextWindow,
+				512_000,
+				"未知 1M 模型观测到 514k 处触发 step_type=23 后应自动收窄有效窗口至 512,000",
+			);
+			await coord.persistTurnAnchor([u1, a1, u2, a2], "pi-sess-ckpt23");
+			const latestAnchorEntry = branchEntries[branchEntries.length - 1] as {
+				data?: { backendCheckpoint?: { stepIdx: number; messageCount: number } };
+			};
+			assert.ok(
+				latestAnchorEntry.data?.backendCheckpoint,
+				"锚点应持久化后端 Checkpointer 边界供后续跨重启复用",
+			);
+
+			// 第 2.5 轮：对压缩前的旧用户 5 张图片执行归档投影（archivedCount=5 >= 4，模拟 pi-traffic-optimization 批量 GC 归档压缩前旧消息），
+			// 由于该消息已被 step_type=23 压缩，不得触发反膨胀重建，必须继续复用原 32k 热会话
+			const u1ArchivedImg: UserMessage = {
+				role: "user",
+				content: [
+					{ type: "text", text: "FOLLOWUP_MSG:PRE_CKPT_HUGE_MARKER_AAA" },
+					{ type: "text", text: `[已归档图片 ctx://image/${imgHash}] 1` },
+					{ type: "text", text: `[已归档图片 ctx://image/${imgHash}] 2` },
+					{ type: "text", text: `[已归档图片 ctx://image/${imgHash}] 3` },
+					{ type: "text", text: `[已归档图片 ctx://image/${imgHash}] 4` },
+					{ type: "text", text: `[已归档图片 ctx://image/${imgHash}] 5` },
+				],
+				timestamp: 1,
+			};
+			const u2b: UserMessage = { role: "user", content: "FOLLOWUP_MSG:KEEP_HOT_AFTER_CKPT", timestamp: 25 };
+			const a2b = await coord
+				.streamSimple(
+					futureModel,
+					makeCtx("Workspace rule v1", [u1ArchivedImg, a1, u2, a2, u2b]),
+					{ sessionId: "pi-sess-ckpt23" },
+				)
+				.result();
+			assert.equal(a2b.stopReason, "stop");
+			assert.equal(a2b.responseId, a2.responseId, "压缩前旧前缀发生批量归档投影时不得拆毁已压缩热会话");
+
+			// 第 3 轮：修改项目规则导致 mountDigest 变更，被迫触发路径 3 重建，同时验证不会把压缩前旧历史倒灌进新会话
+			fs.writeFileSync(agentsMdPath, "# Workspace rule v2\nChanged rule forces rebuild.\n");
+			const u3: UserMessage = { role: "user", content: "FOLLOWUP_MSG:POST_CKPT_FOLLOWUP_BBB", timestamp: 3 };
+			let rebuiltPayload: unknown;
+			const a3 = await coord
+				.streamSimple(
+					futureModel,
+					makeCtx("Workspace rule v2 (changed rule forces rebuild)", [u1, a1, u2, a2, u2b, a2b, u3]),
+					{
+						sessionId: "pi-sess-ckpt23",
+						onPayload: (payload) => {
+							rebuiltPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(a3.stopReason, "stop");
+			assert.notEqual(a3.responseId, a2.responseId, "mountDigest 变更后应重建新会话");
+			const payloadStr = JSON.stringify(rebuiltPayload);
+			assert.ok(
+				payloadStr.includes("NATIVE_CKPT_SUMMARY_V1"),
+				`重建会话必须复用后端 Checkpointer 原生摘要，实际载荷=${payloadStr}`,
+			);
+			assert.ok(
+				!payloadStr.includes("PRE_CKPT_HUGE_MARKER_AAA"),
+				"压缩前的早期旧历史不得再次倒灌进重建后的新会话",
+			);
+			assert.ok(payloadStr.includes("CHECKPOINT_STEP_DONE"), "压缩后的近期消息应完整保留");
+			assert.ok(payloadStr.includes("POST_CKPT_FOLLOWUP_BBB"), "末尾最新用户提问应完整保留");
+
+			// 第 4a 轮：模拟 Pi 重启（清空内存会话）且分支中存在压缩后 32k 锚点 -> 路径 2 直接分叉已压缩库，仅发送压缩后增量、不重放压缩前旧历史
+			await coord.invalidatePiSession("pi-sess-ckpt23");
+			const u4: UserMessage = { role: "user", content: "FOLLOWUP_MSG:AFTER_RESTART_CCC", timestamp: 4 };
+			let forkRestartPayload: unknown;
+			const a4 = await coord
+				.streamSimple(
+					futureModel,
+					makeCtx("Workspace rule v1", [u1, a1, u2, a2, u2b, a2b, u3, a3, u4]),
+					{
+						sessionId: "pi-sess-ckpt23",
+						onPayload: (payload) => {
+							forkRestartPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(a4.stopReason, "stop");
+			const forkRestartStr = JSON.stringify(forkRestartPayload);
+			assert.ok(!forkRestartStr.includes("PRE_CKPT_HUGE_MARKER_AAA"), "分叉已压缩库时绝不得倒灌压缩前旧历史");
+			assert.ok(forkRestartStr.includes("AFTER_RESTART_CCC"));
+
+			// 第 4b 轮：若分支仅剩压缩前高占用（480k）可分叉锚点且存在更晚的 backendCheckpoint 记录 -> 路径 2 必须跳过过时/满载旧分叉，由路径 3 复用原生摘要重建
+			await coord.invalidatePiSession("pi-sess-ckpt23");
+			const firstAnchorData = (branchEntries[0] as { data?: { usedTokens?: number } }).data;
+			if (firstAnchorData) {
+				firstAnchorData.usedTokens = 480_000;
+			}
+			const secondAnchorData = (branchEntries[1] as { data?: { dbCheckpoint?: unknown } }).data;
+			if (secondAnchorData) {
+				delete secondAnchorData.dbCheckpoint;
+			}
+			let skipForkPayload: unknown;
+			const a4b = await coord
+				.streamSimple(
+					futureModel,
+					makeCtx("Workspace rule v1", [u1, a1, u2, a2, u2b, a2b, u3, a3, u4]),
+					{
+						sessionId: "pi-sess-ckpt23",
+						onPayload: (payload) => {
+							skipForkPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(a4b.stopReason, "stop");
+			const skipForkStr = JSON.stringify(skipForkPayload);
+			assert.ok(skipForkStr.includes("NATIVE_CKPT_SUMMARY_V1"), "跳过过时/满载压缩前旧分叉后应由路径 3 复用后端原生摘要");
+			assert.ok(!skipForkStr.includes("PRE_CKPT_HUGE_MARKER_AAA"), "跳过旧分叉重建同样不得倒灌压缩前旧历史");
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("拦截后端账号/服务停用软错误告警为 error（不写入 36 token 正常消息污染上下文水位）", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-account-disabled-"));
+		const binPath = writeMockAgyExecutable(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "pi-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const coord = new TurnCoordinator(
+			createStubPiApi(),
+			new AcpProcessManager(),
+			new AgyTurnMirrorBroker(),
+			cfg,
+		);
+
+		try {
+			const res = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						messages: [{ role: "user", content: "TRIGGER_ACCOUNT_DISABLED_WARNING", timestamp: 1 }],
+					}),
+					{ sessionId: "pi-sess-disabled" },
+				)
+				.result();
+			assert.equal(res.stopReason, "error", "账号/服务停用告警必须作为 error 终止而非正常 stop");
+			assert.equal(res.usage.totalTokens, 0, "失败消息不得写入 36 token 正常用量导致窗口显示骤降");
+			assert.ok(res.errorMessage?.includes("disabled in this account"));
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });

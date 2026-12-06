@@ -190,6 +190,14 @@ export interface DiscoveredCatalogSnapshot {
 /** 运行时从 usage_update.size 观测到的后端容量，可能大于原生 Checkpointer 水位。 */
 const runtimeObservedWindows = new Map<string, number>();
 
+/** 运行时在本地 SQLite 观测到原生 Checkpointer（step_type=23）触发时的实际水位上限（按裸模型 ID 归一） */
+const runtimeObservedCheckpointCeilings = new Map<string, number>();
+
+function normalizeCheckpointCeilingModelKey(modelId: string): string {
+	const lower = modelId.trim().toLowerCase();
+	return splitEffortSuffix(lower)?.baseId ?? lower;
+}
+
 export function normalizeReportedContextWindow(size: number | undefined): number | undefined {
 	if (typeof size !== "number" || !Number.isFinite(size) || size < 16_000) {
 		return undefined;
@@ -210,14 +218,92 @@ export function getObservedContextWindow(modelId: string): number | undefined {
 	return runtimeObservedWindows.get(modelId);
 }
 
-/** 以已核实的 AGY 原生 Checkpointer 水位规划回放和 Pi 自动压缩。 */
-export function resolveAgyContextWindow(modelId: string, capacity: number): number {
-	const lower = modelId.toLowerCase();
-	const baseId = splitEffortSuffix(lower)?.baseId ?? lower;
-	if (baseId === "gemini-4-neon" || baseId === "gemini-4-carbon") {
-		return Math.min(capacity, 512_000);
+/**
+ * 记录运行期间实测到的后端原生 Checkpointer 触发水位，供尚未纳入静态表的模型动态收窄有效窗口，
+ * 避免未来新增或调整阈值的模型反复触发后端压缩。
+ */
+export function recordObservedCheckpointCeiling(
+	modelId: string,
+	observedCeiling: number | undefined,
+): boolean {
+	if (typeof observedCeiling !== "number" || !Number.isFinite(observedCeiling) || observedCeiling < 32_000) {
+		return false;
 	}
-	return capacity;
+	const key = normalizeCheckpointCeilingModelKey(modelId);
+	if (!key) return false;
+	const normalized = Math.floor(observedCeiling);
+	const prev = runtimeObservedCheckpointCeilings.get(key);
+	const next = prev !== undefined ? Math.min(prev, normalized) : normalized;
+	if (prev === next) {
+		return false;
+	}
+	runtimeObservedCheckpointCeilings.set(key, next);
+	return true;
+}
+
+export function getObservedCheckpointCeiling(modelId: string): number | undefined {
+	return runtimeObservedCheckpointCeilings.get(normalizeCheckpointCeilingModelKey(modelId));
+}
+
+/**
+ * 根据运行期实测的后端原生 Checkpointer（step_type=23）触发水位动态收窄未知或变体模型的有效窗口。
+ * 仅当实测触发水位显著低于当前有效窗口时才按 16k 边界向下取整记录，避免已对齐模型出现噪声抖动。
+ */
+export function learnObservedCheckpointCeiling(
+	modelId: string,
+	triggerPromptTokens: number | undefined,
+	currentEffectiveWindow: number,
+	isAuthoritativeMetadata = true,
+): number | undefined {
+	if (
+		typeof triggerPromptTokens !== "number" ||
+		!Number.isFinite(triggerPromptTokens) ||
+		triggerPromptTokens < 32_000
+	) {
+		return undefined;
+	}
+	const ratioGate = isAuthoritativeMetadata ? 0.92 : 0.85;
+	if (triggerPromptTokens >= currentEffectiveWindow * ratioGate) {
+		return undefined;
+	}
+	const quantized = Math.max(32_000, Math.floor(triggerPromptTokens / 16_000) * 16_000);
+	if (quantized >= currentEffectiveWindow) {
+		return undefined;
+	}
+	recordObservedCheckpointCeiling(modelId, quantized);
+	return getObservedCheckpointCeiling(modelId);
+}
+
+/**
+ * 以已核实的 AGY 原生 Checkpointer 水位规划回放和 Pi 自动压缩：
+ * - Gemini 4 全系（Neon / Carbon / Hydrogen / Argon 及后续同代模型）与 Orchestrator：512,000；
+ * - Gemini 3.8 Flash：256,000；
+ * - Gemini 2.5 Flash：128,000；
+ * - Claude Opus/Sonnet 5.5（默认 claude-1m_840k 变体）：840,000；
+ * - GPT-OSS 120B：80,000；
+ * 同时叠加运行时观测到的更低 Checkpointer 触发水位，避免单步与重建反复撞线。
+ */
+export function resolveAgyContextWindow(modelId: string, capacity: number): number {
+	const baseId = normalizeCheckpointCeilingModelKey(modelId);
+	let effective = capacity;
+
+	if (baseId.startsWith("gemini-4-") || baseId.includes("orchestrator")) {
+		effective = Math.min(effective, 512_000);
+	} else if (baseId === "gemini-3.8-flash") {
+		effective = Math.min(effective, 256_000);
+	} else if (baseId === "gemini-2.5-flash") {
+		effective = Math.min(effective, 128_000);
+	} else if (baseId === "claude-opus-5-5" || baseId === "claude-sonnet-5-5") {
+		effective = Math.min(effective, 840_000);
+	} else if (baseId.includes("gpt-oss")) {
+		effective = Math.min(effective, 80_000);
+	}
+
+	const observedCeiling = runtimeObservedCheckpointCeilings.get(baseId);
+	if (observedCeiling !== undefined) {
+		effective = Math.min(effective, observedCeiling);
+	}
+	return effective;
 }
 
 /** 按模型家族推断默认上下文窗口与最大输出 Token 规格 */
@@ -231,14 +317,14 @@ export function inferModelSpecs(modelId: string): {
 
 	if (lower.includes("gpt-oss")) {
 		return {
-			contextWindow: observed ?? 131_072,
+			contextWindow: resolveAgyContextWindow(modelId, observed ?? 131_072),
 			maxTokens: 16_384,
 			supportsImage: false,
 		};
 	}
 	if (lower.includes("claude-")) {
 		return {
-			contextWindow: observed ?? 1_000_000,
+			contextWindow: resolveAgyContextWindow(modelId, observed ?? 1_000_000),
 			maxTokens: 64_000,
 			supportsImage: true,
 		};
@@ -255,7 +341,7 @@ export function inferModelSpecs(modelId: string): {
 		};
 	}
 	return {
-		contextWindow: observed ?? 256_000,
+		contextWindow: resolveAgyContextWindow(modelId, observed ?? 256_000),
 		maxTokens: 32_768,
 		supportsImage: true,
 	};
@@ -430,6 +516,7 @@ export function getSeedModels(): ChatModelConfig[] {
 	return [
 		makeChatModelConfig("gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"]),
 		makeChatModelConfig("gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"]),
+		makeChatModelConfig("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"]),
 		makeChatModelConfig("gemini-3.8-flash", "Gemini 3.8 Flash", ["low", "medium", "high"]),
 		makeChatModelConfig("claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"]),
 		makeChatModelConfig("claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"]),

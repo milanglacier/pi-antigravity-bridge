@@ -333,6 +333,11 @@ export interface FreshReplayPlanOptions {
 	visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[];
 	/** 可选前置工作区上下文块（`<workspace_context>...</workspace_context>`） */
 	workspaceContextBlock?: string;
+	/** 可选：后端原生 Checkpointer 已生成的早期历史摘要（重放时置于历史最前端并计入总预算） */
+	priorSummary?: {
+		text: string;
+		coveredMessageCount: number;
+	};
 	/** 当前模型上下文窗口上限（用于按比例计算多步预注入总预算，默认 200k） */
 	maxContextWindowTokens?: number;
 	/** 单步估算 token 安全上限（默认 `SAFE_SINGLE_STEP_MAX_TOKENS`） */
@@ -849,8 +854,12 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	const { visibleMessages, workspaceContextBlock } = options;
 	const maxStepBytes = options.maxSingleStepBytes ?? SAFE_SINGLE_STEP_MAX_BYTES;
 	const maxStepTokens = options.maxSingleStepTokens ?? SAFE_SINGLE_STEP_MAX_TOKENS;
+	const rawPriorSummary = options.priorSummary?.text?.trim();
+	const priorSummaryText = rawPriorSummary
+		? `[Prior conversation summary covering the earliest ${options.priorSummary!.coveredMessageCount} compacted messages]\n${rawPriorSummary}`
+		: undefined;
 
-	if (visibleMessages.length === 0) {
+	if (visibleMessages.length === 0 && !priorSummaryText) {
 		const base: AcpPromptBlock[] = workspaceContextBlock
 			? [
 					{ type: "text", text: workspaceContextBlock },
@@ -865,7 +874,10 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		};
 	}
 
-	const { historySlice, activeTail } = splitHistoryAndActiveTail(visibleMessages);
+	const { historySlice, activeTail } =
+		visibleMessages.length > 0
+			? splitHistoryAndActiveTail(visibleMessages)
+			: { historySlice: [], activeTail: [] };
 	const rawTailBlocks = buildActiveTailBlocks(activeTail);
 	const wsBytes = workspaceContextBlock ? Buffer.byteLength(workspaceContextBlock, "utf8") + 1 : 0;
 	const wsTokens = workspaceContextBlock ? estimateStepTokens(workspaceContextBlock) + 1 : 0;
@@ -876,6 +888,24 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		"</conversation-checkpoint>\n\nPlease respond to the latest message(s) below based on the checkpoint context above:";
 	const wrapperBytes = Buffer.byteLength(headerText, "utf8") + Buffer.byteLength(footerText, "utf8") + 160;
 	const wrapperTokens = estimateStepTokens(headerText) + estimateStepTokens(footerText) + 64;
+
+	const contextWindow = Math.max(
+		32_000,
+		options.maxContextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+	);
+	const defaultTotalHistoryTokens = Math.min(
+		MAX_PRELOAD_TOTAL_HISTORY_TOKENS,
+		Math.floor(contextWindow * 0.6),
+	);
+	const totalHistoryTokenBudget = Math.max(
+		0,
+		options.maxTotalHistoryTokens ?? Math.max(8_000, defaultTotalHistoryTokens),
+	);
+	const totalHistoryByteBudget = Math.max(
+		0,
+		options.maxTotalHistoryBytes ??
+			Math.min(MAX_PRELOAD_TOTAL_HISTORY_BYTES, totalHistoryTokenBudget * 4),
+	);
 
 	// 1. 构建单步纯公开协议降级块（严格扣除 workspaceContextBlock 与末尾用户提问，绝不触发 agy 尾部硬切）
 	let fallbackWorkspaceText = workspaceContextBlock;
@@ -918,13 +948,69 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	}
 
 	const safeTailMeasured = measurePromptBlocksSize(safeSingleStepTailBlocks);
-	const availSingleHistoryBytes = Math.max(
+	const rawSingleHistoryBytes = Math.max(
 		0,
 		maxStepBytes - fallbackWsBytes - safeTailMeasured.bytes - wrapperBytes,
 	);
-	const availSingleHistoryTokens = Math.max(
+	const rawSingleHistoryTokens = Math.max(
 		0,
 		maxStepTokens - fallbackWsTokens - safeTailMeasured.tokens - wrapperTokens,
+	);
+	const availSingleBeforeSummaryBytes =
+		options.maxTotalHistoryBytes !== undefined || options.maxTotalHistoryTokens !== undefined
+			? Math.min(rawSingleHistoryBytes, totalHistoryByteBudget)
+			: rawSingleHistoryBytes;
+	const availSingleBeforeSummaryTokens =
+		options.maxTotalHistoryTokens !== undefined
+			? Math.min(rawSingleHistoryTokens, totalHistoryTokenBudget)
+			: rawSingleHistoryTokens;
+
+	let fallbackSummaryText: string | undefined;
+	let fallbackSummaryBytes = 0;
+	let fallbackSummaryTokens = 0;
+	let summaryRequiredShrinkInSingleStep = false;
+	if (priorSummaryText && !tailRequiredShrinkInSingleStep) {
+		const rawSummaryBytes = Buffer.byteLength(priorSummaryText, "utf8") + 1;
+		const rawSummaryTokens = estimateStepTokens(priorSummaryText) + 1;
+		const maxFallbackSummaryBytes =
+			historySlice.length > 0
+				? Math.floor(availSingleBeforeSummaryBytes * 0.65)
+				: availSingleBeforeSummaryBytes;
+		const maxFallbackSummaryTokens =
+			historySlice.length > 0
+				? Math.floor(availSingleBeforeSummaryTokens * 0.65)
+				: availSingleBeforeSummaryTokens;
+		if (
+			rawSummaryBytes <= availSingleBeforeSummaryBytes &&
+			rawSummaryTokens <= availSingleBeforeSummaryTokens &&
+			rawSummaryBytes <= maxFallbackSummaryBytes &&
+			rawSummaryTokens <= maxFallbackSummaryTokens
+		) {
+			fallbackSummaryText = priorSummaryText;
+			fallbackSummaryBytes = rawSummaryBytes;
+			fallbackSummaryTokens = rawSummaryTokens;
+		} else if (maxFallbackSummaryBytes >= 512 && maxFallbackSummaryTokens >= 256) {
+			summaryRequiredShrinkInSingleStep = true;
+			fallbackSummaryText = truncateTextMiddleToSafeBudget(
+				priorSummaryText,
+				maxFallbackSummaryBytes - 1,
+				maxFallbackSummaryTokens - 1,
+				"\n...[prior summary trimmed in single-step fallback]...\n",
+				0.5,
+			);
+			fallbackSummaryBytes = Buffer.byteLength(fallbackSummaryText, "utf8") + 1;
+			fallbackSummaryTokens = estimateStepTokens(fallbackSummaryText) + 1;
+		} else {
+			summaryRequiredShrinkInSingleStep = true;
+		}
+	} else if (priorSummaryText && tailRequiredShrinkInSingleStep) {
+		summaryRequiredShrinkInSingleStep = true;
+	}
+
+	const availSingleHistoryBytes = Math.max(0, availSingleBeforeSummaryBytes - fallbackSummaryBytes);
+	const availSingleHistoryTokens = Math.max(
+		0,
+		availSingleBeforeSummaryTokens - fallbackSummaryTokens,
 	);
 
 	const singleStepHistory = selectSingleStepReplayHistory(
@@ -936,8 +1022,15 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	if (fallbackWorkspaceText) {
 		singleStepFallbackBlocks.push({ type: "text", text: fallbackWorkspaceText });
 	}
-	if (singleStepHistory.blocks.length > 0 || singleStepHistory.omittedCount > 0) {
+	if (
+		fallbackSummaryText ||
+		singleStepHistory.blocks.length > 0 ||
+		singleStepHistory.omittedCount > 0
+	) {
 		singleStepFallbackBlocks.push({ type: "text", text: headerText });
+		if (fallbackSummaryText) {
+			singleStepFallbackBlocks.push({ type: "text", text: fallbackSummaryText });
+		}
 		if (singleStepHistory.omittedCount > 0) {
 			singleStepFallbackBlocks.push({
 				type: "text",
@@ -948,36 +1041,28 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	}
 	singleStepFallbackBlocks.push(...safeSingleStepTailBlocks);
 
-	// 只有原文全部放得下时才直接发送。单步降级发生的裁剪也应触发分段计划。
+	const boundedByExplicitTotalBudgetWithinSingleStep =
+		options.maxTotalHistoryTokens !== undefined &&
+		totalHistoryTokenBudget <= rawSingleHistoryTokens &&
+		totalHistoryByteBudget <= rawSingleHistoryBytes;
+
+	// 只有原文全部放得下（或已严格命中小于单步上限的显式总预算）时才直接发送；单步降级发生的裁剪应触发分段计划。
 	if (
-		singleStepHistory.omittedCount === 0 &&
+		(singleStepHistory.omittedCount === 0 || boundedByExplicitTotalBudgetWithinSingleStep) &&
 		!singleStepHistory.truncated &&
 		!tailRequiredShrinkInSingleStep &&
-		!workspaceRequiredShrinkInSingleStep
+		!workspaceRequiredShrinkInSingleStep &&
+		!summaryRequiredShrinkInSingleStep
 	) {
 		return {
 			preloadedTurns: [],
 			finalPromptBlocks: singleStepFallbackBlocks,
 			singleStepFallbackBlocks,
-			omittedMessageCount: 0,
+			omittedMessageCount: singleStepHistory.omittedCount,
 		};
 	}
 
 	// 2. 超出单步安全预算 -> 构建多步 SQLite 预注入计划
-	const contextWindow = Math.max(
-		DEFAULT_CONTEXT_WINDOW_TOKENS,
-		options.maxContextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
-	);
-	const totalHistoryTokenBudget =
-		options.maxTotalHistoryTokens ??
-		Math.max(
-			maxStepTokens,
-			Math.min(MAX_PRELOAD_TOTAL_HISTORY_TOKENS, Math.floor(contextWindow * 0.6)),
-		);
-	const totalHistoryByteBudget =
-		options.maxTotalHistoryBytes ??
-		Math.min(MAX_PRELOAD_TOTAL_HISTORY_BYTES, totalHistoryTokenBudget * 4);
-
 	const preloadEntriesReversed: string[] = [];
 	const preservedRecentHistoryImages: Array<{
 		block: Extract<AcpPromptBlock, { type: "image" }>;
@@ -988,6 +1073,32 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	let totalUsedHistoryBytes = 0;
 	let totalUsedHistoryTokens = 0;
 	let omittedMessageCount = 0;
+
+	let preloadSummaryText: string | undefined;
+	if (priorSummaryText && totalHistoryByteBudget >= 512 && totalHistoryTokenBudget >= 256) {
+		const summaryCapBytes =
+			historySlice.length > 0
+				? Math.max(512, Math.floor(totalHistoryByteBudget * 0.5))
+				: totalHistoryByteBudget;
+		const summaryCapTokens =
+			historySlice.length > 0
+				? Math.max(256, Math.floor(totalHistoryTokenBudget * 0.5))
+				: totalHistoryTokenBudget;
+		const rawSummaryBytes = Buffer.byteLength(priorSummaryText, "utf8") + 1;
+		const rawSummaryTokens = estimateStepTokens(priorSummaryText) + 1;
+		preloadSummaryText =
+			rawSummaryBytes <= summaryCapBytes && rawSummaryTokens <= summaryCapTokens
+				? priorSummaryText
+				: truncateTextMiddleToSafeBudget(
+						priorSummaryText,
+						summaryCapBytes - 1,
+						summaryCapTokens - 1,
+						"\n...[prior summary truncated to stay within model context budget]...\n",
+						0.5,
+					);
+		totalUsedHistoryBytes += Buffer.byteLength(preloadSummaryText, "utf8") + 1;
+		totalUsedHistoryTokens += estimateStepTokens(preloadSummaryText) + 1;
+	}
 
 	for (let i = historySlice.length - 1; i >= 0; i--) {
 		const historyMsg = historySlice[i];
@@ -1023,15 +1134,20 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		let entryBytes = Buffer.byteLength(entryText, "utf8") + 1;
 		let entryTokens = estimateStepTokens(entryText) + 1;
 
+		const remainBytes = Math.max(0, totalHistoryByteBudget - totalUsedHistoryBytes);
+		const remainTokens = Math.max(0, totalHistoryTokenBudget - totalUsedHistoryTokens);
+
 		// 最近一条就超过历史总预算时，尽量保留其首尾，避免整个最近上下文被丢弃。
 		if (
 			preloadEntriesReversed.length === 0 &&
-			(entryBytes > totalHistoryByteBudget || entryTokens > totalHistoryTokenBudget)
+			remainBytes >= 512 &&
+			remainTokens >= 256 &&
+			(entryBytes > remainBytes || entryTokens > remainTokens)
 		) {
 			entryText = truncateTextMiddleToSafeBudget(
 				entryText,
-				totalHistoryByteBudget - 1,
-				totalHistoryTokenBudget - 1,
+				remainBytes - 1,
+				remainTokens - 1,
 				"\n...[history entry truncated to stay within model context budget]...\n",
 			);
 			entryBytes = Buffer.byteLength(entryText, "utf8") + 1;
@@ -1094,6 +1210,9 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		currentTokens += pTokens;
 	};
 
+	if (preloadSummaryText) {
+		appendAtomicPiece(preloadSummaryText);
+	}
 	if (omittedMessageCount > 0) {
 		appendAtomicPiece(
 			`[Note: ${omittedMessageCount} earlier historical messages were omitted to stay within the model context window budget.]`,

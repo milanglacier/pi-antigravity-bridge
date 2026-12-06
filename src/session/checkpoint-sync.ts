@@ -19,6 +19,15 @@ export interface SqliteDbCheckpoint {
 	fingerprint: string;
 }
 
+export interface BackendCheckpointAnchor {
+	/** 本地 SQLite `steps` 表中该次 `step_type = 23` CHECKPOINT 步的 `idx` */
+	stepIdx: number;
+	/** 该次 Checkpointer 触发时已总结覆盖的 Pi 可见消息数量（即 `[0, messageCount)`） */
+	messageCount: number;
+	/** `[0, messageCount)` 前缀消息的确定性摘要，用于跨分支与重启校验 */
+	transcriptDigest: string;
+}
+
 export interface AgySessionAnchor {
 	version: 1;
 	/** 关联的 AGY ACP 会话 UUID */
@@ -39,8 +48,10 @@ export interface AgySessionAnchor {
 	projectionDigest?: string;
 	/** 可选：该 AGY 会话实际承载的 `pi-traffic-optimization` 归档占位符总数 */
 	projectedCount?: number;
-	/** 可选：该锚点落盘时后端已使用的上下文 token 水位（供恢复时评估是否因归档投影重建） */
+	/** 可选：该锚点落盘时后端已使用的上下文 token 水位（供恢复时评估是否因归档投影重建及扣减分叉预算） */
 	usedTokens?: number;
+	/** 可选：后端 AGY 原生 Checkpointer 最近一次触发边界（供被迫重建时复用摘要，防止倒灌压缩前旧历史） */
+	backendCheckpoint?: BackendCheckpointAnchor;
 	/** 可选的本地 SQLite 会话数据库检查点水位 */
 	dbCheckpoint?: SqliteDbCheckpoint;
 }
@@ -125,6 +136,48 @@ export function findBranchAnchorForHistory(options: {
 	}
 
 	return { kind: "none" };
+}
+
+/**
+ * 沿会话分支查找最近一条已落盘且前缀与当前 `priorMessages` 完全匹配的后端 Checkpointer 边界。
+ * 跨 `mountDigest` / `toolMode` 变更同样有效（摘要仅依赖历史对话语义），供重建会话时复用原生压缩摘要，避免倒灌旧历史。
+ */
+export function findLatestBackendCheckpointForHistory(options: {
+	branchEntries: readonly SessionEntry[];
+	priorMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[];
+	config: BridgeConfig;
+}): { agySessionId: string; checkpoint: BackendCheckpointAnchor } | undefined {
+	const { branchEntries, priorMessages, config } = options;
+	if (branchEntries.length === 0 || priorMessages.length === 0) {
+		return undefined;
+	}
+
+	let best: { agySessionId: string; checkpoint: BackendCheckpointAnchor } | undefined;
+
+	for (let i = branchEntries.length - 1; i >= 0; i--) {
+		const entry = branchEntries[i];
+		if (entry.type !== "custom") continue;
+		const custom = entry as CustomEntry<AgySessionAnchor>;
+		if (custom.customType !== AGY_SESSION_ANCHOR_CUSTOM_TYPE || !custom.data) continue;
+
+		const anchor = custom.data;
+		const ckpt = anchor.backendCheckpoint;
+		if (anchor.version !== 1 || !anchor.agySessionId || !ckpt) continue;
+		if (ckpt.stepIdx < 0 || ckpt.messageCount <= 0 || ckpt.messageCount > priorMessages.length) {
+			continue;
+		}
+		if (best && ckpt.messageCount <= best.checkpoint.messageCount) {
+			continue;
+		}
+		if (!hasLocalConversationDb(config, anchor.agySessionId)) continue;
+
+		const sliceDigest = computeTranscriptDigest(priorMessages.slice(0, ckpt.messageCount));
+		if (sliceDigest === ckpt.transcriptDigest) {
+			best = { agySessionId: anchor.agySessionId, checkpoint: ckpt };
+		}
+	}
+
+	return best;
 }
 
 type NodeSqliteModule = typeof import("node:sqlite");
@@ -223,6 +276,13 @@ export interface SqliteGenerationUsage {
 	thoughtTokens?: number;
 	/** 该次 `PLANNER_RESPONSE` 内含的工具调用总数（用于多工具分步执行时的精确守恒分摊） */
 	plannedToolCalls?: number;
+}
+
+export interface SqliteCheckpointStepInfo {
+	stepIdx: number;
+	summary?: string;
+	/** 该次 Checkpointer 压缩调用本身的提示词总量（input + cacheRead + cacheWrite），反映实际触发水位 */
+	triggerPromptTokens?: number;
 }
 
 export interface SqliteUpstreamImageSnapshot {
@@ -549,6 +609,140 @@ export async function readSqliteGenerationUsagesSinceWithRetry(
 		}
 	}
 	return [];
+}
+
+/**
+ * 解析 AGY `steps.step_payload`（`step_type = 23` 即 `CHECKPOINT`）中嵌套的原生压缩摘要文本。
+ * 结构：`CortexStep.field 30 (CortexStepCheckpoint)` -> `field 5 (summary)`。
+ */
+export function parseCheckpointStepSummary(stepPayload: Uint8Array): string | undefined {
+	if (!stepPayload || stepPayload.byteLength === 0) return undefined;
+	const topFields = parseRawProtobufFields(stepPayload);
+	const ckptField = topFields.find((f) => f.field === 30 && f.sub && f.sub.byteLength > 0);
+	if (!ckptField?.sub) return undefined;
+	const ckptInner = parseRawProtobufFields(ckptField.sub);
+	const summaryField = ckptInner.find((f) => f.field === 5 && f.sub && f.sub.byteLength > 0);
+	if (!summaryField?.sub) return undefined;
+	const text = utf8Decoder.decode(summaryField.sub).trim();
+	return text.length > 0 ? text : undefined;
+}
+
+/** 读取指定会话当前已落盘的最大 `step_type = 23`（CHECKPOINT）步索引，不存在时返回 `-1` */
+export async function readCurrentMaxSqliteCheckpointStepIdx(
+	config: BridgeConfig,
+	agySessionId: string,
+): Promise<number> {
+	if (!agySessionId) return -1;
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return -1;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return -1;
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		const row = db
+			.prepare(
+				"SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM steps WHERE step_type = 23 AND status = 3",
+			)
+			.get() as { maxIdx: number } | undefined;
+		return typeof row?.maxIdx === "number" ? row.maxIdx : -1;
+	} catch {
+		return -1;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+/**
+ * 以只读方式读取指定水位之后最新完成的 AGY 原生 `CHECKPOINT`（`step_type = 23`）步及其摘要文本与触发水位。
+ */
+export async function readLatestSqliteCheckpointStep(
+	config: BridgeConfig,
+	agySessionId: string,
+	afterStepIdx = -1,
+): Promise<SqliteCheckpointStepInfo | undefined> {
+	if (!agySessionId) return undefined;
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return undefined;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return undefined;
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		const row = db
+			.prepare(
+				"SELECT idx, step_payload, metadata FROM steps WHERE step_type = 23 AND status = 3 AND idx > ? ORDER BY idx DESC LIMIT 1",
+			)
+			.get(afterStepIdx) as
+			| { idx: number; step_payload?: Uint8Array | null; metadata?: Uint8Array | null }
+			| undefined;
+		if (!row || typeof row.idx !== "number") {
+			return undefined;
+		}
+		const summary =
+			row.step_payload && row.step_payload.byteLength > 0
+				? parseCheckpointStepSummary(row.step_payload)
+				: undefined;
+		const metaUsage =
+			row.metadata && row.metadata.byteLength > 0
+				? parseStepMetadataGenerationUsage(row.metadata, row.idx)
+				: undefined;
+		const promptSum = metaUsage
+			? metaUsage.inputTokens + metaUsage.cacheReadTokens + metaUsage.cacheWriteTokens
+			: 0;
+		return {
+			stepIdx: row.idx,
+			summary,
+			...(promptSum > 0 ? { triggerPromptTokens: promptSum } : {}),
+		};
+	} catch {
+		return undefined;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+/** 按精确 `stepIdx` 从历史 SQLite 会话库只读提取对应 `CHECKPOINT`（`step_type = 23`）摘要文本 */
+export async function readSqliteCheckpointSummaryAtStep(
+	config: BridgeConfig,
+	agySessionId: string,
+	stepIdx: number,
+): Promise<string | undefined> {
+	if (!agySessionId || stepIdx < 0) return undefined;
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return undefined;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return undefined;
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 500);
+		const row = db
+			.prepare("SELECT step_payload FROM steps WHERE idx = ? AND step_type = 23 AND status = 3 LIMIT 1")
+			.get(stepIdx) as { step_payload?: Uint8Array | null } | undefined;
+		if (!row?.step_payload || row.step_payload.byteLength === 0) {
+			return undefined;
+		}
+		return parseCheckpointStepSummary(row.step_payload);
+	} catch {
+		return undefined;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
 }
 
 interface RawProtobufField {

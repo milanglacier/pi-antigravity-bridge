@@ -495,6 +495,32 @@ describe("配额软错误拦截、认证状态指纹与跨平台路径解析", (
 			timestamp: Date.now(),
 		};
 		assert.equal(isRetryableAssistantError(formattedMessage), false);
+
+		// 账号/服务禁用告警必须识别为 accountError（避免被当成 36 token 正常回复污染上下文）且支持跨 chunk 拦截
+		const disabledFilter = new QuotaSoftErrorFilter();
+		const dis1 = disabledFilter.push("\n⚠ This service has been disabled in this ");
+		assert.equal(dis1.safeText, "\n");
+		assert.equal(dis1.accountError, undefined);
+		const dis2 = disabledFilter.push(
+			"account for violation of Terms of Service. Please contact your administrator for more information.\n",
+		);
+		assert.ok(dis2.accountError?.includes("disabled in this account"));
+		assert.equal(isAuthErrorMessage(dis2.accountError!), true);
+		assert.equal(isQuotaOrAuthError(new Error(dis2.accountError!)), true);
+
+		const disabledAssistantMsg: AssistantMessage = {
+			...formattedMessage,
+			errorMessage: `Antigravity account/service error: ${dis2.accountError}`,
+		};
+		assert.equal(isRetryableAssistantError(disabledAssistantMsg), false);
+
+		// 代码块与行内示例中的账号禁用文案不得误拦
+		const disabledFence = new QuotaSoftErrorFilter();
+		const dfRes = disabledFence.push(
+			"说明：⚠ This service has been disabled in this account\n```\n⚠ This service has been disabled in this account.\n```\nOK\n",
+		);
+		assert.equal(dfRes.accountError, undefined);
+		assert.ok(dfRes.safeText.includes("OK"));
 	});
 
 	it("认证元数据指纹跨平台解析正确且仅依赖 stat 元数据检测变更（不读取凭据内容）", () => {

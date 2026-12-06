@@ -28,6 +28,14 @@ const LEGACY_ATTEMPT_QUOTA_REGEX =
 	/^\s*⚠\s*API error\s*\(attempt\s+\d+\):.*(?:RESOURCE_EXHAUSTED|code\s*429|quota|rate[_\s-]?limit)/i;
 
 /**
+ * 匹配 AGY 在账号禁用、服务停用或认证失效时向正文流注入的行首告警行
+ * （如 `⚠ This service has been disabled in this account for violation of Terms of Service...`）。
+ * 拦截为错误而非正常回复，防止写入 `input=0, totalTokens=36` 污染上下文占用并在切账号后自动热重载。
+ */
+const ACCOUNT_SERVICE_ERROR_LINE_REGEX =
+	/^\s*⚠\s*(?:API error\s*\(attempt\s+\d+\):\s*)?(?:this\s+service\s+has\s+been\s+disabled\s+(?:in\s+this\s+account|for\s+violation)\b.*|your\s+account\s+(?:has\s+been\s+)?(?:disabled|suspended)\b.*|authentication\s+required\b.*|oauth\s+session\s+expired\b.*)/i;
+
+/**
  * 匹配 AGY 在上游流瞬断或服务端瞬时波动自动重试时向流中注入的非 429 告警行（如 `⚠ API error (attempt 1): stream reading error: unexpected EOF`）。
  * 此类重试由后端自动恢复，剥离该提示行避免污染模型正式回复正文与会话历史。
  */
@@ -39,6 +47,10 @@ const SUSPICIOUS_LINE_PREFIXES = [
 	"⚠ API error",
 	"⚠ Individual quota",
 	"⚠ Quota",
+	"⚠ This service",
+	"⚠ Your account",
+	"⚠ Authentication",
+	"⚠ OAuth",
 ];
 
 const CJK_CHARS_REGEX = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/g;
@@ -56,10 +68,20 @@ function isQuotaExhaustedLine(line: string): boolean {
 	return QUOTA_ERROR_LINE_REGEX.test(trimmed) || LEGACY_ATTEMPT_QUOTA_REGEX.test(trimmed);
 }
 
+function isAccountServiceErrorLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (!trimmed) return false;
+	return ACCOUNT_SERVICE_ERROR_LINE_REGEX.test(trimmed);
+}
+
 function isTransientApiRetryLine(line: string): boolean {
 	const trimmed = line.trim();
 	if (!trimmed) return false;
-	return !isQuotaExhaustedLine(trimmed) && TRANSIENT_API_RETRY_LINE_REGEX.test(trimmed);
+	return (
+		!isQuotaExhaustedLine(trimmed) &&
+		!isAccountServiceErrorLine(trimmed) &&
+		TRANSIENT_API_RETRY_LINE_REGEX.test(trimmed)
+	);
 }
 
 function mightBecomeFenceOrQuotaLine(lineStartFragment: string, inFenceBlock: boolean): boolean {
@@ -75,7 +97,7 @@ function mightBecomeFenceOrQuotaLine(lineStartFragment: string, inFenceBlock: bo
 	if (inFenceBlock) {
 		return false;
 	}
-	if (isQuotaExhaustedLine(trimmed)) {
+	if (isQuotaExhaustedLine(trimmed) || isAccountServiceErrorLine(trimmed)) {
 		return true;
 	}
 	for (const prefix of SUSPICIOUS_LINE_PREFIXES) {
@@ -87,22 +109,30 @@ function mightBecomeFenceOrQuotaLine(lineStartFragment: string, inFenceBlock: bo
 }
 
 /**
- * 流式行首状态跟踪与 429 配额软错误拦截器。
- * 严格维护 `atLineStart` 与代码块围栏状态：行中文本直接零延迟透传，不会因跨 chunk 切分把行内示例误判为行首 429 告警或漏计跨块围栏。
+ * 流式行首状态跟踪与 429 配额 / 账号服务禁用软错误拦截器。
+ * 严格维护 `atLineStart` 与代码块围栏状态：行中文本直接零延迟透传，不会因跨 chunk 切分把行内示例误判为行首告警或漏计跨块围栏。
  */
 export class QuotaSoftErrorFilter {
 	private heldLine = "";
 	private atLineStart = true;
 	private detectedError?: string;
+	private detectedAccountError?: string;
 	private inFenceBlock = false;
 
 	get quotaErrorMessage(): string | undefined {
 		return this.detectedError;
 	}
 
-	push(chunk: string): { safeText: string; quotaError?: string } {
+	get accountErrorMessage(): string | undefined {
+		return this.detectedAccountError;
+	}
+
+	push(chunk: string): { safeText: string; quotaError?: string; accountError?: string } {
 		if (this.detectedError) {
 			return { safeText: "", quotaError: this.detectedError };
+		}
+		if (this.detectedAccountError) {
+			return { safeText: "", accountError: this.detectedAccountError };
 		}
 		if (!chunk) {
 			return { safeText: "" };
@@ -125,6 +155,12 @@ export class QuotaSoftErrorFilter {
 						safeText: safeParts.join(""),
 						quotaError: this.detectedError,
 					};
+				} else if (!this.inFenceBlock && isAccountServiceErrorLine(seg)) {
+					this.detectedAccountError = seg.replace(/^\s*⚠\s*/, "").trim();
+					return {
+						safeText: safeParts.join(""),
+						accountError: this.detectedAccountError,
+					};
 				} else if (!this.inFenceBlock && isTransientApiRetryLine(seg)) {
 					this.atLineStart = true;
 					continue;
@@ -144,6 +180,12 @@ export class QuotaSoftErrorFilter {
 					safeText: safeParts.join(""),
 					quotaError: this.detectedError,
 				};
+			} else if (!this.inFenceBlock && isAccountServiceErrorLine(tail)) {
+				this.detectedAccountError = tail.replace(/^\s*⚠\s*/, "").trim();
+				return {
+					safeText: safeParts.join(""),
+					accountError: this.detectedAccountError,
+				};
 			} else if (mightBecomeFenceOrQuotaLine(tail, this.inFenceBlock)) {
 				this.heldLine = tail;
 			} else {
@@ -155,10 +197,14 @@ export class QuotaSoftErrorFilter {
 		return { safeText: safeParts.join("") };
 	}
 
-	flush(): { safeText: string; quotaError?: string } {
+	flush(): { safeText: string; quotaError?: string; accountError?: string } {
 		if (this.detectedError) {
 			this.heldLine = "";
 			return { safeText: "", quotaError: this.detectedError };
+		}
+		if (this.detectedAccountError) {
+			this.heldLine = "";
+			return { safeText: "", accountError: this.detectedAccountError };
 		}
 		const rem = this.heldLine;
 		this.heldLine = "";
@@ -171,6 +217,9 @@ export class QuotaSoftErrorFilter {
 			} else if (!this.inFenceBlock && isQuotaExhaustedLine(rem)) {
 				this.detectedError = rem.replace(/^\s*⚠\s*/, "").trim();
 				return { safeText: "", quotaError: this.detectedError };
+			} else if (!this.inFenceBlock && isAccountServiceErrorLine(rem)) {
+				this.detectedAccountError = rem.replace(/^\s*⚠\s*/, "").trim();
+				return { safeText: "", accountError: this.detectedAccountError };
 			} else if (!this.inFenceBlock && isTransientApiRetryLine(rem)) {
 				return { safeText: "" };
 			}
@@ -341,15 +390,15 @@ export class StepStreamWriter {
 		});
 	}
 
-	/** 追加模型正文增量，返回值若包含 `quotaError` 表示捕获到 429 重试软错误 */
-	appendTextDelta(rawDelta: string): { quotaError?: string } {
+	/** 追加模型正文增量，返回值若包含 `quotaError` 或 `accountError` 表示捕获到配额/账号服务软错误 */
+	appendTextDelta(rawDelta: string): { quotaError?: string; accountError?: string } {
 		if (this.terminated || rawDelta.length === 0) return {};
 
-		const { safeText, quotaError } = this.messageFilter.push(rawDelta);
+		const { safeText, quotaError, accountError } = this.messageFilter.push(rawDelta);
 		if (safeText.length > 0) {
 			this.emitRawText(safeText);
 		}
-		return { quotaError };
+		return { quotaError, accountError };
 	}
 
 	/** 当前消息是否尚未发出过任何流式 delta（用于判断是否需分两帧发送首个工具 JSON 增量以供实时 TPS 采样） */
@@ -495,11 +544,11 @@ export class StepStreamWriter {
 	finishTurn(
 		acpStopReason: AcpPromptStopReason,
 		usageOrRaw?: AcpPromptUsage | Usage,
-	): { quotaError?: string } {
+	): { quotaError?: string; accountError?: string } {
 		if (this.terminated) return {};
 		const flushed = this.flushHeldText();
-		if (flushed.quotaError) {
-			return { quotaError: flushed.quotaError };
+		if (flushed.quotaError || flushed.accountError) {
+			return { quotaError: flushed.quotaError, accountError: flushed.accountError };
 		}
 
 		this.ensureStarted();
@@ -543,12 +592,12 @@ export class StepStreamWriter {
 		this.stream.end(this.message);
 	}
 
-	private flushHeldText(): { quotaError?: string } {
-		const { safeText, quotaError } = this.messageFilter.flush();
+	private flushHeldText(): { quotaError?: string; accountError?: string } {
+		const { safeText, quotaError, accountError } = this.messageFilter.flush();
 		if (safeText.length > 0) {
 			this.emitRawText(safeText);
 		}
-		return { quotaError };
+		return { quotaError, accountError };
 	}
 
 	private emitRawText(text: string): void {
