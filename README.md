@@ -2,7 +2,7 @@
 
 A [Pi](https://pi.dev) extension that lets you use the models from your Google
 Antigravity account in Pi. It talks to the model through the official
-Antigravity CLI (`agy acp`), and Pi does everything else: Pi's tools, Pi's
+Antigravity CLI (`agy`), and Pi does everything else: Pi's tools, Pi's
 tool approvals, Pi's system prompt (including your `AGENTS.md` files and
 skills), compaction, and the session tree. The model never sees Antigravity's
 own tools.
@@ -37,36 +37,22 @@ pi -e git:github.com/milanglacier/pi-antigravity-bridge
    thinking levels; if the model lacks the exact level, the closest one is
    used.
 
-Pi saves the model list and reads it from `agy` again when the saved list is
-more than a day old.
+The model list is read from `agy` again when it is more than a day old.
 
 Everything you know from Pi works as usual: tool calls and approvals,
 images, steering while the model works, `/tree`, `/fork`, `/clone`,
 `/resume`, and `/compact`.
 
-### How a conversation reaches the model
+### Long history and long tool output
 
-Antigravity keeps its own copy of each conversation. When you continue a Pi
-session normally, only your new messages are sent. When the history changes
-in a way Antigravity cannot follow, such as after `/tree`, `/fork`, editing
-an earlier message, or `/compact`, the extension starts a new Antigravity
-conversation and sends Pi's history as one message.
+After you change the history with `/tree`, `/fork`, `/compact`, or by editing
+an earlier message, the model receives the whole Pi history again. If that
+history is too long, its oldest part is saved to a Markdown file, and the
+model reads that file with Pi's `read` tool when it needs it.
 
-If that history is too long for one message, the oldest part is saved to a
-Markdown file, and the model is asked to read it. A single message that is
-too long, such as a summary request for `/compact`, keeps its start and its
-end, and its middle is saved the same way. Images from earlier messages are
-saved the same way when they do not fit. The model reads these files with
-Pi's `read` tool. Where Pi offers no `read` tool, such as in the request that
-writes a `/compact` summary, the extension answers those reads itself.
-
-Antigravity passes about 10 KB of a tool's output to the model at once. When a
-tool's output is longer, the model gets its start and its end with a note
-that names the lines left out, and the full output is saved in the same
-folder for the model to read in parts. Pi still shows you the full output.
-These files are kept in `~/.pi/agent/antigravity-bridge/replay/`. You can
-delete them at any time; a conversation that still needs one will simply
-not find it.
+When a tool's output is longer than about 10 KB, the model sees only its start
+and its end, and it reads the rest from a file when it needs it. Pi still shows
+you the full output.
 
 ### Background process
 
@@ -90,9 +76,15 @@ Set these as environment variables:
 |---|---|
 | `PI_AGY_BIN` | Path to the `agy` executable. By default it is found on `PATH` or in the usual install locations. |
 
-The extension writes one file into the `agy` data directory: the agent
-definition `~/.gemini/config/agents/pi-bridge/agent.md`, which tells `agy` to
-offer the model no tools of its own.
+## Files
+
+The extension writes files in two places:
+
+- `~/.pi/agent/antigravity-bridge/replay/` holds the history and tool output
+  files that the model reads. You can delete them at any time, but the model
+  then cannot read that part of a conversation that still uses them.
+- `~/.gemini/config/agents/pi-bridge/agent.md` tells `agy` not to offer the
+  model its own tools.
 
 ## Credits
 

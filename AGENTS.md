@@ -76,17 +76,13 @@ other code depends on. Every test must be worth its maintenance and run time.
 
 There are two suites:
 
-- **Unit tests** (`npm test`, part of `npm run check`) never call a real
-  model. They use a fake `agy acp` process that speaks the ACP protocol over
-  stdio.
-- **End-to-end tests** (`npm run test:e2e`) run the real `pi` with this
-  extension and the real `agy` binary, but never a real model or the user's
-  sign-in. Each test gives `agy` a temporary `HOME` and data directory and
-  points its enterprise model gateway (`AGY_LLM_GATEWAY_URL`,
-  `AGY_LLM_GATEWAY_API_KEY`) at a local fake server that answers in the Gemini
-  API format with scripted replies. They catch `agy` and Pi releases that
-  break the ACP protocol, the MCP bridge, or the provider contract. Run them
-  after changes to those areas and when bumping Pi or `agy`.
+- **Unit tests** (`npm test`, part of `npm run check`) must never call a real
+  model. They run against a fake `agy acp` process.
+- **End-to-end tests** (`npm run test:e2e`) run the real `pi` and the real
+  `agy`, but must never reach a real model or the user's sign-in. Run them
+  after changes to the ACP protocol handling, the MCP bridge, or the provider
+  contract, and when bumping Pi or `agy`, since those releases can break these
+  areas without failing the unit tests.
 
 ## Types and checks
 
@@ -143,8 +139,9 @@ requests, read its tokens, or read or write its conversation databases under
 risk to the user's account, and the database format changes between `agy`
 releases. Use only the public ACP protocol and MCP. Deleting the empty
 conversation files that a model-list probe leaves behind is the one allowed
-exception. The fake model gateway in the end-to-end tests is not an exception:
-it serves a throwaway `agy` data directory and never sees real traffic.
+exception. The fake model gateway in the end-to-end tests does not break this
+rule, because it serves a throwaway `agy` data directory and never sees real
+traffic.
 
 ## agy owns the conversation, Pi owns the transcript
 
