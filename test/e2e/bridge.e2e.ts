@@ -10,9 +10,9 @@ if (skip) console.log(`Skipping the end-to-end suite: ${skip}`);
 
 const TIMEOUT = 120_000;
 
-/** Text of the newest content entry, including tool responses. */
+/** Text of the newest content entry, including tool responses, without Pi's instructions. */
 function lastContent(request: GeminiRequest): string {
-	return JSON.stringify(request.contents.at(-1) ?? {});
+	return JSON.stringify(request.contents.at(-1) ?? {}).replace(/\[Instructions\][\s\S]*?\[End of instructions\]/u, "");
 }
 
 /**
@@ -74,12 +74,17 @@ test("lists Antigravity models and leaves no agy process when no Antigravity mod
 	}
 });
 
-test("answers with thinking and text, and sends Pi's system prompt and tools", { skip, timeout: TIMEOUT }, async () => {
+test("answers with thinking and text, and sends Pi's instructions and tools", { skip, timeout: TIMEOUT }, async () => {
 	const harness = await startPi({ responder, files: { "AGENTS.md": "E2E-RULE: always mention PINEAPPLE.\n" } });
 	try {
 		await harness.selectFakeModel();
 		const request = await ask(harness, "hello ALPHA");
-		assert.match(systemText(request), /E2E-RULE: always mention PINEAPPLE/u);
+		assert.match(contentsText(request), /E2E-RULE: always mention PINEAPPLE/u);
+		assert.doesNotMatch(systemText(request), /E2E-RULE/u, "agy keeps its own system prompt");
+		// Pi's introduction and docs pointers are left out wherever they would go.
+		for (const text of [systemText(request), contentsText(request)]) {
+			assert.doesNotMatch(text, /running inside pi|Pi documentation/u);
+		}
 		assert.ok(functionNames(request).includes("mcp_pi_read"));
 		assert.ok(!functionNames(request).includes("run_command"), "agy's own tools must not be offered");
 		const message = await lastAssistant(harness);
@@ -117,6 +122,7 @@ test("replays history after a tree rewind and copies the agy session for a clone
 		// A continued session receives native history, not a replay.
 		assert.ok(second.contents.length >= 3);
 		assert.match(contentsText(second), /ALPHA/u);
+		assert.equal(contentsText(second).match(/E2E-RULE/gu)?.length, 1, "a continued session gets Pi's instructions once");
 
 		// Rewind to the first reply: agy has seen BRAVO since, so the history is replayed.
 		const { entries } = await harness.client.getEntries();
@@ -129,7 +135,7 @@ test("replays history after a tree rewind and copies the agy session for a clone
 		assert.match(replayText, /Conversation history/u);
 		assert.match(replayText, /ALPHA/u);
 		assert.doesNotMatch(replayText, /BRAVO/u);
-		assert.match(systemText(rewound), /E2E-RULE/u, "a new agy session needs Pi's system prompt");
+		assert.match(replayText, /E2E-RULE/u, "a new agy session needs Pi's instructions");
 
 		// A clone continues a copy of the same agy session.
 		const before = await bindings(harness);
@@ -137,7 +143,7 @@ test("replays history after a tree rewind and copies the agy session for a clone
 		const cloned = await ask(harness, "fourth DELTA");
 		assert.ok(cloned.contents.length >= 3, "a clone should not need a replay");
 		assert.match(contentsText(cloned), /CHARLIE/u);
-		assert.match(systemText(cloned), /E2E-RULE/u, "a copied agy session needs Pi's system prompt");
+		assert.match(contentsText(cloned), /E2E-RULE/u, "a copied agy session keeps Pi's instructions");
 		const after = await bindings(harness);
 		assert.notEqual(after.at(-1), before.at(-1), "the clone must use its own agy session");
 	} finally {

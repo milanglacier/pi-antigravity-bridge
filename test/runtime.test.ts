@@ -67,10 +67,7 @@ test("answers a held tool call with Pi's tool result and continues the same agy 
 	assert.deepEqual(events.find((event) => event.type === "permission")?.outcome, { outcome: "selected", optionId: "allow" });
 	assert.deepEqual(events.find((event) => event.type === "tools")?.names, ["read"]);
 	const sessionNew = events.find((event) => event.type === "request" && event.method === "session/new");
-	assert.deepEqual(
-		(sessionNew?.params as { _meta?: unknown } | undefined)?._meta,
-		{ antigravity: { systemPrompt: { append: "SYSTEM-PROMPT" } } },
-	);
+	assert.equal((sessionNew?.params as { _meta?: unknown } | undefined)?._meta, undefined, "agy keeps its own system prompt");
 
 	// With no turn in progress, the process stops once the idle time has passed.
 	const agy = starts().at(-1);
@@ -84,6 +81,30 @@ function toolResult(call: AssistantMessage["content"][number] | undefined, text:
 	assert.ok(call && call.type === "toolCall");
 	return { role: "toolResult", toolCallId: call.id, toolName: "read", content: [{ type: "text", text }], isError: false, timestamp: 2 };
 }
+
+test("sends Pi's instructions in the first prompt of an agy session and again only after they change", async () => {
+	const runtime = new AgyRuntime({ binary: () => fake.binary, env, fileDir: () => fake.dir });
+	const stream = createStream({ runtime, tracker: new BindingTracker(), cwd: () => fake.dir, fileDir: () => fake.dir });
+	const model = makeModel("fake", "Fake", ["low", "high"]);
+	const before = fake.events().length;
+	const messages: Message[] = [];
+	const ask = async (systemPrompt: string, text: string) => {
+		messages.push({ role: "user", content: text, timestamp: messages.length });
+		const reply = await stream(model, normalizeContext({ systemPrompt, tools: [READ_TOOL], messages }), { sessionId: "pi-1" }).result();
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		messages.push(reply);
+		return reply.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+	};
+	try {
+		assert.match(await ask("RULES-ONE", "first"), /^ECHO:\[Instructions\][\s\S]*RULES-ONE[\s\S]*first$/u);
+		assert.equal(await ask("RULES-ONE", "second"), "ECHO:second");
+		assert.match(await ask("RULES-TWO", "third"), /^ECHO:\[Instructions\][\s\S]*RULES-TWO[\s\S]*third$/u);
+		const created = fake.events().slice(before).filter((event) => event.type === "request" && event.method === "session/new");
+		assert.equal(created.length, 1, "changed instructions do not need a new agy session");
+	} finally {
+		await runtime.dispose();
+	}
+});
 
 test("closes the agy session that a replay replaces", async () => {
 	const runtime = new AgyRuntime({ binary: () => fake.binary, env, fileDir: () => fake.dir });

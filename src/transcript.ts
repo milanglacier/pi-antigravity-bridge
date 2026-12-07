@@ -1,11 +1,49 @@
 import * as path from "node:path";
-import type { ImageContent, Message, SystemMessage, TextContent } from "@earendil-works/pi-ai";
+import {
+	getCurrentSystemMessage,
+	getSystemMessageText,
+	type ImageContent,
+	type Message,
+	type SystemMessage,
+	type TextContent,
+	type TranscriptMessages,
+} from "@earendil-works/pi-ai";
 import type { AcpContentBlock } from "./acp/protocol.ts";
 import { IMAGE_EXTENSIONS } from "./mcp/history.ts";
 import { charStart, lineAt, sha256, writeOnce } from "./text.ts";
 
-/** Pi messages that `agy` sees as conversation turns. System messages travel separately. */
+/**
+ * Pi messages that `agy` sees as conversation turns. Pi's system message
+ * reaches the model as instructions at the start of a prompt (see `agyInstructions`).
+ */
 export type ConversationMessage = Exclude<Message, SystemMessage>;
+
+/** The opening line of Pi's default system prompt. */
+const PI_INTRO = /^[^\n]*You are a coding assistant running inside pi, a coding agent harness\.[^\n]*\n*/mu;
+const PI_TOOLS = /<tools>\n[\s\S]*?\n<\/tools>\n*/u;
+const PI_DOCS = /<docs>\nPi documentation[\s\S]*?\n<\/docs>\n*/u;
+
+/**
+ * Pi's instructions for the model: Pi's current system prompt without the
+ * parts of Pi's default prompt that describe Pi rather than the task. Those
+ * are the opening line that introduces Pi, the tool list, which repeats the
+ * MCP tool declarations under names the model does not see (`read` instead of
+ * `mcp_pi_read`), and the pointers to Pi's own documentation. Only the
+ * default prompt has both a `tools` and a `docs` section; a custom prompt is
+ * kept whole. An extension can also replace the prompt with plain text that
+ * embeds Pi's default prompt; then those parts are found by their text.
+ */
+export function agyInstructions(messages: TranscriptMessages): string {
+	const message = getCurrentSystemMessage(messages);
+	if (!message) return "";
+	if (message.sections && "tools" in message.sections && "docs" in message.sections) {
+		const { preamble: _preamble, tools: _tools, docs: _docs, ...sections } = message.sections;
+		return getSystemMessageText({ ...message, sections });
+	}
+	const text = getSystemMessageText(message);
+	if (!PI_INTRO.test(text)) return text;
+	return text.replace(PI_INTRO, "").replace(PI_TOOLS, "").replace(PI_DOCS, "").trim();
+}
 
 export function conversationMessages(messages: readonly Message[]): ConversationMessage[] {
 	return messages.filter((message): message is ConversationMessage => message.role !== "system");
@@ -108,6 +146,8 @@ export function userEntry(content: string | ReadonlyArray<TextContent | ImageCon
 export interface PromptLimits {
 	/** Inline text budget in UTF-8 bytes. `agy` cuts one prompt at 192,000 bytes. */
 	textBytes: number;
+	/** Inline budget for Pi's instructions, which count toward `textBytes`. */
+	instructionsBytes: number;
 	/** Inline image budget for images from history. */
 	historyImageBytes: number;
 	historyImages: number;
@@ -115,6 +155,7 @@ export interface PromptLimits {
 
 export const DEFAULT_LIMITS: PromptLimits = {
 	textBytes: 150_000,
+	instructionsBytes: 64_000,
 	historyImageBytes: 4_000_000,
 	historyImages: 8,
 };
@@ -142,6 +183,30 @@ export interface PromptParts {
 }
 
 const NOTE_BYTES = 600;
+
+const INSTRUCTIONS_HEADER =
+	"[Instructions]\n" +
+	"Follow these instructions for the rest of this conversation. A later [Instructions] block replaces this one.\n\n";
+const INSTRUCTIONS_FOOTER = "\n[End of instructions]\n\n";
+
+/**
+ * Pi's instructions framed for the start of a prompt. Instructions longer
+ * than their budget keep their start inline, and the full text goes to a
+ * file the model reads, so they never crowd out the messages to answer.
+ */
+export function instructionsBlock(instructions: string, options: PromptOptions): string {
+	if (!instructions) return "";
+	const limit = (options.limits ?? DEFAULT_LIMITS).instructionsBytes;
+	const buffer = Buffer.from(instructions);
+	if (buffer.length <= limit) return `${INSTRUCTIONS_HEADER}${instructions}${INSTRUCTIONS_FOOTER}`;
+	const file = path.join(options.fileDir, `instructions-${sha256(instructions).slice(0, 16)}.md`);
+	writeOnce(file, instructions);
+	const end = charStart(buffer, Math.max(0, limit - NOTE_BYTES));
+	const note =
+		`\n\n[These instructions continue past byte ${end} of ${buffer.length}. ` +
+		`The full text is in ${file}; ${readHint(options)} before you continue.]`;
+	return `${INSTRUCTIONS_HEADER}${buffer.subarray(0, end).toString("utf8")}${note}${INSTRUCTIONS_FOOTER}`;
+}
 
 /** Inline size of an entry: its text plus the blank line that follows it in the prompt. */
 function textBytes(entry: Entry): number {

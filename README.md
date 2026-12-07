@@ -3,9 +3,15 @@
 A [Pi](https://pi.dev) extension that lets you use the models from your Google
 Antigravity account in Pi. It talks to the model through the official
 Antigravity CLI (`agy`), and Pi does everything else: Pi's tools, Pi's
-tool approvals, Pi's system prompt (including your `AGENTS.md` files and
-skills), compaction, and the session tree. The model never sees Antigravity's
+tool approvals, Pi's instructions (your `AGENTS.md` files, skills, and tool
+rules), compaction, and the session tree. The model never sees Antigravity's
 own tools.
+
+Antigravity keeps its own system prompt. Pi's instructions reach the model at
+the start of the conversation, and again when they change. Parts of Pi's
+default system prompt that only describe Pi itself are left out: its opening
+introduction, its tool list (the model gets the tools directly), and the
+pointers to Pi's documentation.
 
 ## Requirements
 

@@ -5,7 +5,6 @@ import {
 	type AssistantMessageEventStream,
 	calculateCost,
 	createAssistantMessageEventStream,
-	getCurrentSystemPrompt,
 	getCurrentTools,
 	type JsonObject,
 	type Model,
@@ -21,12 +20,14 @@ import { fileReader } from "./mcp/history.ts";
 import { mcpToolName } from "./mcp/schema.ts";
 import { modelToolName } from "./mcp/server.ts";
 import { NoticeFilter } from "./notices.ts";
-import { type ActiveTurn, type AgyRuntime, type AgySession, type SessionSetup, systemHash, toolsHash } from "./runtime.ts";
+import { type ActiveTurn, type AgyRuntime, type AgySession, instructionsHash, type SessionSetup, toolsHash } from "./runtime.ts";
 import {
+	agyInstructions,
 	buildPrompt,
 	type ConversationMessage,
 	conversationMessages,
 	type Entry,
+	instructionsBlock,
 	labeledEntry,
 	type PromptOptions,
 	prefixHashes,
@@ -87,23 +88,32 @@ function userOnly(messages: readonly ConversationMessage[]): Entry[] | undefined
 	return entries;
 }
 
-/** The whole history as one prompt, for a new `agy` session. */
-function replayPrompt(messages: readonly ConversationMessage[], options: PromptOptions): AcpContentBlock[] {
+/** The whole history as one prompt for a new `agy` session, after `instructions` (a framed block or ""). */
+function replayPrompt(
+	messages: readonly ConversationMessage[],
+	options: PromptOptions,
+	instructions = "",
+): AcpContentBlock[] {
 	const split = trailingStart(messages);
 	const users = split === 0 ? userOnly(messages) : undefined;
-	if (users) return buildPrompt({ history: [], current: users }, options);
+	if (users) return buildPrompt({ header: instructions, history: [], current: users }, options);
 	const history = messages.slice(0, split).map((message) => labeledEntry(message, modelName));
 	const current = messages.slice(split).map((message) => labeledEntry(message, modelName));
 	return buildPrompt(
-		{ header: REPLAY_HEADER, history, separator: REPLAY_SEPARATOR, current, footer: REPLAY_FOOTER },
+		{ header: instructions + REPLAY_HEADER, history, separator: REPLAY_SEPARATOR, current, footer: REPLAY_FOOTER },
 		options,
 	);
 }
 
-/** Messages that the bound session has not seen, as prompt content. */
-function updatePrompt(messages: readonly ConversationMessage[], session: AgySession, options: PromptOptions): AcpContentBlock[] {
+/** Messages that the bound session has not seen, as prompt content after `instructions` (a framed block or ""). */
+function updatePrompt(
+	messages: readonly ConversationMessage[],
+	session: AgySession,
+	options: PromptOptions,
+	instructions = "",
+): AcpContentBlock[] {
 	const users = userOnly(messages);
-	if (users) return buildPrompt({ history: [], current: users }, options);
+	if (users) return buildPrompt({ header: instructions, history: [], current: users }, options);
 	const entries = messages.map((message) => {
 		if (message.role === "toolResult" && session.detached.has(message.toolCallId)) {
 			session.detached.delete(message.toolCallId);
@@ -122,7 +132,7 @@ function updatePrompt(messages: readonly ConversationMessage[], session: AgySess
 		}
 		return labeledEntry(message, modelName);
 	});
-	return buildPrompt({ history: [], current: entries }, options);
+	return buildPrompt({ header: instructions, history: [], current: entries }, options);
 }
 
 function errorText(error: unknown): string {
@@ -331,17 +341,19 @@ async function bindSession(
 	setup: SessionSetup,
 	signal: AbortSignal | undefined,
 ): Promise<Bound> {
-	const { systemPrompt, tools } = setup;
 	const fresh = async (): Promise<Bound> => ({ session: await runtime.newSession(setup, signal), seen: 0, replay: true });
 	if (plan.kind === "replay") return fresh();
 	const record = plan.record;
 	try {
 		let session = runtime.loaded(record.agy) ?? (await runtime.resumeSession(record.agy, setup, signal));
-		const changed = session.systemHash !== systemHash(systemPrompt) || session.toolsHash !== toolsHash(tools);
+		session.instructionsHash ??= record.instructions;
+		const toolsChanged = session.toolsHash !== toolsHash(setup.tools);
 		const running = session.turn && !session.turn.finished;
-		if (plan.kind === "fork" || (changed && !running)) {
-			// A copy picks up the current system prompt and tools without a replay.
-			session = await runtime.forkSession(session.id, setup, signal);
+		if (plan.kind === "fork" || (toolsChanged && !running)) {
+			// A copy picks up the current tools without a replay and keeps the conversation, instructions included.
+			const source = session;
+			session = await runtime.forkSession(source.id, setup, signal);
+			session.instructionsHash = source.instructionsHash;
 		}
 		return { session, seen: record.count, replay: false };
 	} catch {
@@ -360,7 +372,8 @@ async function runBound(
 ): Promise<{ reason: StopReason; error?: string }> {
 	const { runtime, tracker } = deps;
 	const signal = options?.signal;
-	const systemPrompt = getCurrentSystemPrompt(context.messages);
+	const instructions = agyInstructions(context.messages);
+	const currentInstructionsHash = instructionsHash(instructions);
 	const tools = getCurrentTools(context.messages);
 	const messages = conversationMessages(context.messages);
 	const hashes = prefixHashes(messages);
@@ -368,7 +381,7 @@ async function runBound(
 	const plan = tracker.plan(piSession, hashes);
 	const prompt = promptOptions(deps, model, tools);
 
-	const setup = { cwd: deps.cwd(options?.sessionId), systemPrompt, tools };
+	const setup = { cwd: deps.cwd(options?.sessionId), tools };
 	const bound = await bindSession(runtime, plan, setup, signal);
 	const { session } = bound;
 	// Stops and closes the sessions this Pi session used before, such as the one a replay replaces.
@@ -381,7 +394,7 @@ async function runBound(
 			agy: session.id,
 			count: messages.length + 1,
 			hash: all.at(-1) ?? "",
-			system: session.systemHash,
+			instructions: session.instructionsHash ?? "",
 			tools: session.toolsHash,
 			...(dirty ? { dirty: true as const } : {}),
 		};
@@ -390,8 +403,11 @@ async function runBound(
 	try {
 		const fresh = messages.slice(bound.seen);
 		let turn = session.turn && !session.turn.finished ? session.turn : undefined;
+		// Instructions go first in the next prompt whenever the session lacks the current ones.
+		const block = session.instructionsHash === currentInstructionsHash ? "" : instructionsBlock(instructions, prompt);
 		if (bound.replay) {
-			turn = await startTurn(deps, session, model, options, replayPrompt(messages, prompt));
+			turn = await startTurn(deps, session, model, options, replayPrompt(messages, prompt, block));
+			session.instructionsHash = currentInstructionsHash;
 		} else if (turn?.held) {
 			// The running turn waits for a tool result; answer it, and send anything else as steering.
 			const held = turn.held;
@@ -404,11 +420,16 @@ async function runBound(
 				}
 			}
 			if (turn.held === held) held.settle({ content: [{ type: "text", text: "The tool did not run." }], isError: true });
-			if (rest.length > 0) await runtime.steer(session, updatePrompt(rest, session, prompt));
+			if (rest.length > 0) {
+				await runtime.steer(session, updatePrompt(rest, session, prompt, block));
+				session.instructionsHash = currentInstructionsHash;
+			}
 		} else {
 			if (turn) await runtime.cancelAndWait(session);
-			const blocks = fresh.length > 0 ? updatePrompt(fresh, session, prompt) : [{ type: "text" as const, text: "Continue." }];
+			const blocks =
+				fresh.length > 0 ? updatePrompt(fresh, session, prompt, block) : [{ type: "text" as const, text: `${block}Continue.` }];
 			turn = await startTurn(deps, session, model, options, blocks);
+			session.instructionsHash = currentInstructionsHash;
 		}
 		writer.output.providerThinkingLevel = session.selection ? providerThinkingLevel(session.selection) : undefined;
 		const outcome = await consume(writer, session, turn, model, options);
@@ -454,12 +475,11 @@ async function runOneOff(
 ): Promise<{ reason: StopReason; error?: string }> {
 	const { runtime } = deps;
 	const messages = conversationMessages(context.messages);
-	const session = await runtime.newSession(
-		{ cwd: deps.cwd(options?.sessionId), systemPrompt: getCurrentSystemPrompt(context.messages), tools: [] },
-		options?.signal,
-	);
+	const session = await runtime.newSession({ cwd: deps.cwd(options?.sessionId), tools: [] }, options?.signal);
 	try {
-		const turn = await startTurn(deps, session, model, options, replayPrompt(messages, promptOptions(deps, model, [])));
+		const prompt = promptOptions(deps, model, []);
+		const block = instructionsBlock(agyInstructions(context.messages), prompt);
+		const turn = await startTurn(deps, session, model, options, replayPrompt(messages, prompt, block));
 		writer.output.providerThinkingLevel = session.selection ? providerThinkingLevel(session.selection) : undefined;
 		const outcome = await consume(writer, session, turn, model, options);
 		if (outcome.reason === "toolUse") return { reason: "error", error: "The model called a tool in a request without tools" };

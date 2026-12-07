@@ -5,7 +5,7 @@ import { BINDING_ENTRY_TYPE, type BindingRecord, BindingTracker } from "../src/b
 const HASHES = ["", "h1", "h2", "h3", "h4"];
 
 function record(overrides: Partial<BindingRecord>): BindingRecord {
-	return { v: 1, pi: "pi-a", agy: "agy-1", count: 2, hash: "h2", system: "s", tools: "t", ...overrides };
+	return { v: 1, pi: "pi-a", agy: "agy-1", count: 2, hash: "h2", instructions: "s", tools: "t", ...overrides };
 }
 
 function trackerWith(sessionId: string, records: BindingRecord[]): BindingTracker {

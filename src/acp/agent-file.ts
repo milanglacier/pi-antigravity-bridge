@@ -6,7 +6,8 @@ export const MANAGED_AGENT_NAME = "pi-bridge";
 
 // No built-in tools, components, customizations, or MCP servers: the model
 // sees only Pi's tools, served through the extension's own MCP server. The
-// body stays empty because Pi's system prompt arrives through ACP.
+// body stays empty so that `agy` keeps its own system prompt; Pi's
+// instructions travel in the prompts.
 const MANAGED_AGENT_FILE = `---
 name: ${MANAGED_AGENT_NAME}
 description: Model-only agent for the Pi Antigravity bridge. Pi provides every tool.

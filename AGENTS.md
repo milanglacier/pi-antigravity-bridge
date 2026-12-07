@@ -1,7 +1,7 @@
 # pi-antigravity-bridge
 
 A Pi extension that uses the Google Antigravity CLI (`agy acp`) only to talk to
-the model. Pi owns everything else: tools, approvals, the system prompt,
+the model. Pi owns everything else: tools, approvals, Pi's instructions,
 compaction, and the session tree. `agy`'s built-in tools are never offered to
 the model.
 
@@ -84,6 +84,11 @@ There are two suites:
   contract, and when bumping Pi or `agy`, since those releases can break these
   areas without failing the unit tests.
 
+To check that a real turn works, you may run a manual smoke test: the real
+`pi` with the user's signed-in `agy` and a real prompt. The account cost is
+acceptable, but keep the prompt trivial, such as "Reply with just ok.", so the
+model does little work and uses few tokens.
+
 ## Types and checks
 
 - Use the real Pi types from `@earendil-works/pi-*` in `node_modules`. Do not
@@ -150,3 +155,17 @@ Unlike Claude Code, `agy` cannot be pointed at a local relay, so the model sees
 against what the bound `agy` session has already seen. When they no longer
 match, start a new `agy` session and replay Pi's history instead of sending a
 partial update that the model would misread.
+
+## Antigravity refuses requests that carry Pi's system prompt
+
+Antigravity's servers refuse a request when its system prompt identifies Pi,
+for example Pi's default opening line ("You are a coding assistant running
+inside pi, a coding agent harness") or Pi's docs section. Pi's prompt is
+refused there even without those parts. `agy` retries quietly for about two
+and a half minutes and then ends the turn with `⚠ RESOURCE_EXHAUSTED (code
+429)`, so it first looks like a hang and then like a quota error. Pi's
+instructions must therefore not go through `systemPrompt.append`; `agy`'s own
+system prompt stays in place, and Pi's instructions travel in the prompts. The
+fake model gateway in the end-to-end tests cannot catch this, so run a manual
+smoke test after changing how instructions are sent and after bumping Pi or
+`agy`.

@@ -17,8 +17,8 @@ export interface BindingRecord {
 	agy: string;
 	count: number;
 	hash: string;
-	/** Hash of the system prompt the `agy` session has. */
-	system: string;
+	/** Hash of the latest Pi instructions in the `agy` session's conversation. */
+	instructions: string;
 	/** Hash of the tool list the `agy` session has. */
 	tools: string;
 	dirty?: true;
@@ -32,7 +32,7 @@ export function isBindingRecord(value: unknown): value is BindingRecord {
 		typeof value.agy === "string" &&
 		typeof value.count === "number" &&
 		typeof value.hash === "string" &&
-		typeof value.system === "string" &&
+		typeof value.instructions === "string" &&
 		typeof value.tools === "string"
 	);
 }

@@ -120,7 +120,6 @@ export class ActiveTurn {
 
 export interface SessionSetup {
 	cwd: string;
-	systemPrompt: string;
 	/** Pi tools served to the session. Without Pi's read tool, the bridge's history tool is served too. */
 	tools: readonly Tool[];
 }
@@ -128,7 +127,12 @@ export interface SessionSetup {
 /** An `agy` session loaded in the running process. */
 export class AgySession {
 	readonly id: string;
-	readonly systemHash: string;
+	/**
+	 * Hash of the latest Pi instructions that this session's conversation
+	 * holds. Instructions travel in prompts, so a new session has none until
+	 * its first prompt, and a copy holds those of the session it was copied from.
+	 */
+	instructionsHash?: string;
 	readonly toolsHash: string;
 	readonly routeId: string;
 	/** MCP tool name to Pi tool name. */
@@ -148,7 +152,6 @@ export class AgySession {
 
 	constructor(id: string, setup: SessionSetup, route: { routeId: string; toolNames: Map<string, string> }, result: AcpSessionResult) {
 		this.id = id;
-		this.systemHash = systemHash(setup.systemPrompt);
 		this.toolsHash = toolsHash(setup.tools);
 		this.routeId = route.routeId;
 		this.toolNames = route.toolNames;
@@ -158,8 +161,8 @@ export class AgySession {
 	}
 }
 
-export function systemHash(systemPrompt: string): string {
-	return sha256(systemPrompt);
+export function instructionsHash(instructions: string): string {
+	return sha256(instructions);
 }
 
 export function toolsHash(tools: readonly Tool[]): string {
@@ -335,12 +338,7 @@ export class AgyRuntime {
 		this.clearIdle();
 		const toolNames = new Map<string, string>();
 		const { servers, routeId, bind } = this.mcpServers(setup, toolNames);
-		const request = {
-			...params,
-			cwd: setup.cwd,
-			mcpServers: servers,
-			_meta: { antigravity: { systemPrompt: { append: setup.systemPrompt } } },
-		};
+		const request = { ...params, cwd: setup.cwd, mcpServers: servers };
 		let result: unknown;
 		try {
 			result = await connection.request(method, request, { signal, timeoutMs: 120_000 });
