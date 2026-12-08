@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import * as path from "node:path";
 import { after, test } from "node:test";
 import { type AssistantMessage, type Message, normalizeContext, type Tool } from "@earendil-works/pi-ai";
+import { isRecord } from "../src/acp/protocol.ts";
 import { BindingTracker } from "../src/bindings.ts";
 import { makeModel } from "../src/catalog.ts";
 import { AgyRuntime } from "../src/runtime.ts";
@@ -67,7 +68,8 @@ test("answers a held tool call with Pi's tool result and continues the same agy 
 	assert.deepEqual(events.find((event) => event.type === "permission")?.outcome, { outcome: "selected", optionId: "allow" });
 	assert.deepEqual(events.find((event) => event.type === "tools")?.names, ["read"]);
 	const sessionNew = events.find((event) => event.type === "request" && event.method === "session/new");
-	assert.equal((sessionNew?.params as { _meta?: unknown } | undefined)?._meta, undefined, "agy keeps its own system prompt");
+	const params: unknown = sessionNew?.params;
+	assert.equal(isRecord(params) ? params._meta : undefined, undefined, "agy keeps its own system prompt");
 
 	// With no turn in progress, the process stops once the idle time has passed.
 	const agy = starts().at(-1);

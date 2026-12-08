@@ -1,5 +1,4 @@
 import * as http from "node:http";
-import type { AddressInfo } from "node:net";
 
 /**
  * A local stand-in for the Gemini API that `agy` uses as its model gateway
@@ -28,6 +27,49 @@ export interface GeminiRequest {
 /** Decides the reply parts for a turn request. */
 export type Responder = (request: GeminiRequest) => GeminiPart[];
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function optionalString(record: Record<string, unknown>, key: string): boolean {
+	const value = record[key];
+	return value === undefined || typeof value === "string";
+}
+
+function isGeminiPart(value: unknown): value is GeminiPart {
+	if (!isRecord(value)) return false;
+	if (typeof value.text === "string") return value.thought === undefined || typeof value.thought === "boolean";
+	if (isRecord(value.functionCall) && typeof value.functionCall.name === "string" && isRecord(value.functionCall.args)) return true;
+	if (isRecord(value.functionResponse) && typeof value.functionResponse.name === "string" && isRecord(value.functionResponse.response)) return true;
+	return isRecord(value.inlineData) && typeof value.inlineData.mimeType === "string" && typeof value.inlineData.data === "string";
+}
+
+function isGeminiContent(value: unknown): value is GeminiContent {
+	return isRecord(value) && typeof value.role === "string" && Array.isArray(value.parts) && value.parts.every(isGeminiPart);
+}
+
+function isToolGroup(value: unknown): value is NonNullable<GeminiRequest["tools"]>[number] {
+	if (!isRecord(value)) return false;
+	if (value.functionDeclarations === undefined) return true;
+	return (
+		Array.isArray(value.functionDeclarations) &&
+		value.functionDeclarations.every(
+			(declaration) => isRecord(declaration) && typeof declaration.name === "string" && optionalString(declaration, "description"),
+		)
+	);
+}
+
+/** A turn request `agy` sends, without the model name that the URL carries. */
+function isGeminiBody(value: unknown): value is Omit<GeminiRequest, "model"> {
+	if (!isRecord(value) || !Array.isArray(value.contents) || !value.contents.every(isGeminiContent)) return false;
+	if (value.systemInstruction !== undefined) {
+		if (!isRecord(value.systemInstruction) || !Array.isArray(value.systemInstruction.parts)) return false;
+		if (!value.systemInstruction.parts.every((part) => isRecord(part) && optionalString(part, "text"))) return false;
+	}
+	if (value.tools !== undefined && !(Array.isArray(value.tools) && value.tools.every(isToolGroup))) return false;
+	return true;
+}
+
 export const FAKE_MODEL_ID = "fake-model";
 
 export class FakeGateway {
@@ -44,7 +86,9 @@ export class FakeGateway {
 		const server = http.createServer((req, res) => void this.handle(req, res));
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 		this.server = server;
-		this.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const address = server.address();
+		if (address === null || typeof address === "string") throw new Error("The gateway did not report a TCP port");
+		this.url = `http://127.0.0.1:${address.port}`;
 	}
 
 	async stop(): Promise<void> {
@@ -76,7 +120,11 @@ export class FakeGateway {
 			res.writeHead(404).end();
 			return;
 		}
-		const body = JSON.parse(await readBody(req)) as Omit<GeminiRequest, "model">;
+		const body: unknown = JSON.parse(await readBody(req));
+		if (!isGeminiBody(body)) {
+			res.writeHead(400).end();
+			return;
+		}
 		const request: GeminiRequest = { ...body, model: match[1] ?? "" };
 		const parts = isTitleRequest(request) ? [{ text: "Test Conversation" }] : this.reply(request);
 		const response = {

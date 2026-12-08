@@ -2,8 +2,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isRecord } from "../src/acp/protocol.ts";
 
-const FAKE_AGY = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-agy.mjs");
+const FAKE_AGY = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-agy.ts");
 
 export interface FakeAgy {
 	dir: string;
@@ -31,11 +32,13 @@ export function createFakeAgy(): FakeAgy {
 		binary,
 		events() {
 			if (!fs.existsSync(log)) return [];
-			return fs
-				.readFileSync(log, "utf8")
-				.split("\n")
-				.filter(Boolean)
-				.map((line) => JSON.parse(line) as Record<string, unknown>);
+			const events: Array<Record<string, unknown>> = [];
+			for (const line of fs.readFileSync(log, "utf8").split("\n")) {
+				if (!line) continue;
+				const parsed: unknown = JSON.parse(line);
+				if (isRecord(parsed)) events.push(parsed);
+			}
+			return events;
 		},
 		cleanup() {
 			fs.rmSync(dir, { recursive: true, force: true });
