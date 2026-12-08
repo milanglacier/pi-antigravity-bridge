@@ -169,3 +169,11 @@ system prompt stays in place, and Pi's instructions travel in the prompts. The
 fake model gateway in the end-to-end tests cannot catch this, so run a manual
 smoke test after changing how instructions are sent and after bumping Pi or
 `agy`.
+
+## Keep the model limits current
+
+`agy` adds and renames models often. Their context windows and output limits
+are kept by hand in `src/catalog.ts`, and a model missing from it falls back
+to a generic default, so Pi compacts at the wrong point. Review it on every
+`agy` bump and as regular maintenance. Do not add a built-in model list: which
+models are available depends on the account.
