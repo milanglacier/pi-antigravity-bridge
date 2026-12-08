@@ -13,6 +13,17 @@ const log = (event) => {
 	if (process.env.FAKE_AGY_LOG) fs.appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify(event)}\n`);
 };
 
+// `agy models` exits at once: signed in, or signed out when FAKE_AGY_SIGNED_OUT is set.
+if (process.argv[2] === "models") {
+	log({ type: "start", pid: process.pid, args: process.argv.slice(2) });
+	if (process.env.FAKE_AGY_SIGNED_OUT) {
+		console.error("Error: Please sign in to view available models.");
+		process.exit(1);
+	}
+	console.log("Fake");
+	process.exit(0);
+}
+
 const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
 log({ type: "start", pid: process.pid, childPid: child.pid, args: process.argv.slice(2) });
 

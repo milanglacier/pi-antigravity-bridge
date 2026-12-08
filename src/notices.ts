@@ -12,6 +12,8 @@ const RETRY_LINE = /^\s*⚠\s*API error\s*\(attempt\s+\d+\):\s*(.*)$/iu;
 /** A retry notice for one of these errors means the quota is used up. */
 const QUOTA_ERROR = /RESOURCE_EXHAUSTED|\b429\b|quota/iu;
 const NOTICE_LINE = /^\s*⚠(?!\uFE0F)\s*(.*)$/u;
+/** `agy`'s wording for a missing or expired sign-in. */
+export const SIGN_IN_ERROR = /authentication\s+required|oauth\s+session\s+expired/iu;
 const ERROR_NOTICE = new RegExp(
 	[
 		String.raw`^RESOURCE_EXHAUSTED\b`,
@@ -21,8 +23,7 @@ const ERROR_NOTICE = new RegExp(
 		String.raw`^too\s+many\s+requests\b`,
 		String.raw`^this\s+service\s+has\s+been\s+disabled\b`,
 		String.raw`^your\s+account\s+(?:has\s+been\s+)?(?:disabled|suspended)\b`,
-		String.raw`^(?:error:\s*)?authentication\s+required\b`,
-		String.raw`^oauth\s+session\s+expired\b`,
+		String.raw`^(?:error:\s*)?(?:${SIGN_IN_ERROR.source})\b`,
 	].join("|"),
 	"iu",
 );

@@ -142,11 +142,12 @@ already makes it clear.
 requests, read its tokens, or read or write its conversation databases under
 `~/.gemini`. Antigravity's terms treat rewriting requests as unsupported and a
 risk to the user's account, and the database format changes between `agy`
-releases. Use only the public ACP protocol and MCP. Deleting the empty
-conversation files that a model-list probe leaves behind is the one allowed
-exception. The fake model gateway in the end-to-end tests does not break this
-rule, because it serves a throwaway `agy` data directory and never sees real
-traffic.
+releases. Use only the public ACP protocol and MCP. There are two allowed
+exceptions: deleting the empty conversation files that a model-list probe
+leaves behind, and checking whether `agy`'s sign-in file exists, without
+opening it, so Pi can start without waiting for `agy models`. The fake model
+gateway in the end-to-end tests does not break this rule, because it serves a
+throwaway `agy` data directory and never sees real traffic.
 
 ## agy owns the conversation, Pi owns the transcript
 

@@ -16,10 +16,11 @@ import {
 import { type AcpContentBlock, type AcpPromptResult, isRecord } from "./acp/protocol.ts";
 import type { BindingPlan, BindingRecord, BindingTracker } from "./bindings.ts";
 import { providerThinkingLevel, selectModel } from "./catalog.ts";
+import { LOGIN_HINT } from "./config.ts";
 import { fileReader } from "./mcp/history.ts";
 import { mcpToolName } from "./mcp/schema.ts";
 import { modelToolName } from "./mcp/server.ts";
-import { NoticeFilter } from "./notices.ts";
+import { NoticeFilter, SIGN_IN_ERROR } from "./notices.ts";
 import { type ActiveTurn, type AgyRuntime, type AgySession, instructionsHash, type SessionSetup, toolsHash } from "./runtime.ts";
 import {
 	agyInstructions,
@@ -141,6 +142,12 @@ function errorText(error: unknown): string {
 		return `context_length_exceeded: ${message}`;
 	}
 	return message;
+}
+
+/** Append sign-in instructions to an `agy` error that reports a missing or expired sign-in. */
+function withLoginHint(message: string): string {
+	if (!SIGN_IN_ERROR.test(message)) return message;
+	return `${message.replace(/[.\s]+$/u, "")}. ${LOGIN_HINT}`;
 }
 
 function stopReasonFor(result: AcpPromptResult): { reason: StopReason; error?: string } {
@@ -515,10 +522,10 @@ export function createStream(deps: StreamDeps) {
 					writer.done(outcome.reason);
 				} else {
 					const aborted = options?.signal?.aborted === true || outcome.reason === "aborted";
-					writer.fail(aborted ? "aborted" : "error", outcome.error ?? "The Antigravity turn failed");
+					writer.fail(aborted ? "aborted" : "error", withLoginHint(outcome.error ?? "The Antigravity turn failed"));
 				}
 			} catch (error) {
-				writer.fail(options?.signal?.aborted ? "aborted" : "error", errorText(error));
+				writer.fail(options?.signal?.aborted ? "aborted" : "error", withLoginHint(errorText(error)));
 			}
 		})();
 		return stream;

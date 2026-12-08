@@ -1,4 +1,6 @@
-import { execFile } from "node:child_process";
+import { type ChildProcess, execFile } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import {
 	type AuthContext,
 	createProvider,
@@ -8,9 +10,9 @@ import {
 } from "@earendil-works/pi-ai";
 import { buildSpawnSpec, ENV_AGY_BIN, type Env, resolveAgyBinary } from "./acp/binary.ts";
 import { abortError } from "./acp/connection.ts";
-import type { AcpTier } from "./acp/protocol.ts";
+import { type AcpTier, isRecord } from "./acp/protocol.ts";
 import { type ProbeResult, probeModels } from "./catalog.ts";
-import { AGY_NOT_FOUND, API_ID, CATALOG_MAX_AGE_MS, PROVIDER_ID } from "./config.ts";
+import { AGY_NOT_FOUND, API_ID, agyDataDir, CATALOG_MAX_AGE_MS, PROVIDER_ID, savedSignInPath } from "./config.ts";
 
 export interface SignInStatus {
 	signedIn: boolean;
@@ -45,7 +47,14 @@ export class ProviderState {
 	probeError?: string;
 	private signIn?: { status: SignInStatus; at: number; binary: string };
 	/** The `agy models` run in progress, which concurrent checks share. */
-	private signInCheck?: { binary: string; promise: Promise<SignInStatus> };
+	private signInCheck?: ModelsRun & { binary: string };
+
+	/** Where a signed-in answer is kept for later Pi processes. */
+	private readonly savedSignInFile: () => string;
+
+	constructor(savedSignInFile: () => string = savedSignInPath) {
+		this.savedSignInFile = savedSignInFile;
+	}
 
 	env(): Env {
 		return { ...process.env, ...this.providerEnv };
@@ -61,38 +70,124 @@ export class ProviderState {
 	}
 
 	/**
-	 * Whether `agy` is signed in. `agy models` exits with an error when it is
-	 * not; the answer is cached so Pi's frequent auth checks stay cheap.
+	 * Whether `agy` is signed in. With `refresh`, `agy models` always decides:
+	 * it exits with an error when `agy` is not signed in. Without it, the
+	 * answer comes from the first of these that applies:
+	 *
+	 * - `agy`'s sign-in file exists: signed in, and `agy` is not started.
+	 * - A recent answer from `agy models`: that answer.
+	 * - An older signed-in answer, from this process or saved by an earlier
+	 *   one: signed in, while `agy models` checks again in the background.
+	 * - Otherwise Pi waits for `agy models`.
 	 */
 	async signInStatus(signal?: AbortSignal, refresh = false): Promise<SignInStatus> {
 		const binary = this.binary();
 		if (!binary) return { signedIn: false, detail: AGY_NOT_FOUND };
-		const cached = this.signIn;
+		if (refresh) return abortable(this.checkSignIn(binary, true), signal);
+		if (hasSignInFile(this.env())) return { signedIn: true };
+		const cached = this.lastSignIn(binary);
 		const maxAge = cached?.status.signedIn ? SIGNED_IN_CACHE_MS : SIGNED_OUT_CACHE_MS;
-		if (!refresh && cached && cached.binary === binary && Date.now() - cached.at < maxAge) return cached.status;
-		if (this.signInCheck?.binary !== binary) {
-			const promise = runModelsCommand(binary, this.env())
-				.then((status) => {
-					this.signIn = { status, at: Date.now(), binary };
-					return status;
-				})
-				.finally(() => {
-					if (this.signInCheck?.promise === promise) this.signInCheck = undefined;
-				});
-			this.signInCheck = { binary, promise };
+		if (cached && Date.now() - cached.at < maxAge) return cached.status;
+		if (cached?.status.signedIn) {
+			void this.checkSignIn(binary, false);
+			return cached.status;
 		}
-		return abortable(this.signInCheck.promise, signal);
+		return abortable(this.checkSignIn(binary, true), signal);
+	}
+
+	/** The latest answer for `binary` in this process, or else a saved signed-in answer. */
+	private lastSignIn(binary: string): { status: SignInStatus; at: number } | undefined {
+		if (this.signIn?.binary === binary) return this.signIn;
+		const savedAt = readSavedSignIn(this.savedSignInFile(), binary);
+		if (savedAt === undefined) return undefined;
+		this.signIn = { status: { signedIn: true }, at: savedAt, binary };
+		return this.signIn;
+	}
+
+	/**
+	 * Run `agy models`, sharing one run between concurrent checks, and record
+	 * its answer. A run that nobody waits for does not keep Pi from exiting.
+	 */
+	private checkSignIn(binary: string, waited: boolean): Promise<SignInStatus> {
+		if (this.signInCheck?.binary === binary) {
+			if (waited) this.signInCheck.keepAlive();
+			return this.signInCheck.promise;
+		}
+		const run = runModelsCommand(binary, this.env(), waited);
+		const promise = run.promise
+			.then((status) => {
+				this.signIn = { status, at: Date.now(), binary };
+				saveSignIn(this.savedSignInFile(), binary, status);
+				return status;
+			})
+			.finally(() => {
+				if (this.signInCheck?.promise === promise) this.signInCheck = undefined;
+			});
+		this.signInCheck = { binary, promise, keepAlive: run.keepAlive };
+		return promise;
 	}
 }
 
-function runModelsCommand(binary: string, env: Env): Promise<SignInStatus> {
+/**
+ * Whether `agy`'s sign-in file exists. The file is never opened. Pi waits for
+ * the sign-in check before it opens a session, and `agy models` takes one to
+ * two seconds, or ten when offline, so the file is checked first. If the
+ * sign-in in that file has expired, the check still reports signed in, and the
+ * first turn fails with `agy`'s sign-in error. `agy` keeps its sign-in in the
+ * system keyring when one is available, and then there is no file.
+ */
+function hasSignInFile(env: Env): boolean {
+	return fs.existsSync(path.join(agyDataDir(env), "antigravity-oauth-token"));
+}
+
+/** When the saved answer was checked, if it is a signed-in answer for `binary`. */
+function readSavedSignIn(file: string, binary: string): number | undefined {
+	try {
+		const saved: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (isRecord(saved) && saved.binary === binary && typeof saved.checkedAt === "number") return saved.checkedAt;
+	} catch {
+		// Missing or unreadable: there is no saved answer.
+	}
+	return undefined;
+}
+
+/**
+ * Save a signed-in answer, or forget it when `agy` asks to sign in. Other
+ * failures, such as a timeout while offline, keep the saved answer, because
+ * they say nothing about the sign-in.
+ */
+function saveSignIn(file: string, binary: string, status: SignInStatus): void {
+	try {
+		if (status.signedIn) {
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, JSON.stringify({ binary, checkedAt: Date.now() }));
+		} else if (/sign in/iu.test(status.detail ?? "")) {
+			fs.rmSync(file, { force: true });
+		}
+	} catch {
+		// The saved answer only saves time at the next start.
+	}
+}
+
+interface ModelsRun {
+	promise: Promise<SignInStatus>;
+	/** Make the run keep Pi alive until it ends. */
+	keepAlive(): void;
+}
+
+/** Run `agy models`. Unless `keepAlive`, the run does not keep Pi from exiting. */
+function runModelsCommand(binary: string, env: Env, keepAlive: boolean): ModelsRun {
 	const spec = buildSpawnSpec(binary, ["models"], env);
-	return new Promise((resolve) => {
-		execFile(
+	let child: ChildProcess | undefined;
+	// A timer of its own instead of execFile's `timeout`, which cannot be unref'd.
+	let timer: NodeJS.Timeout | undefined;
+	const promise = new Promise<SignInStatus>((resolve) => {
+		child = execFile(
 			spec.command,
 			spec.args,
-			{ env, timeout: 30_000, windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments },
+			{ env, windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments },
 			(error, stdout, stderr) => {
+				clearTimeout(timer);
 				if (!error) {
 					resolve({ signedIn: true });
 					return;
@@ -101,7 +196,25 @@ function runModelsCommand(binary: string, env: Env): Promise<SignInStatus> {
 				resolve({ signedIn: false, detail: output || error.message });
 			},
 		);
+		timer = setTimeout(() => child?.kill(), 30_000);
 	});
+	const hold = (keep: boolean) => {
+		for (const handle of [timer, child, child?.stdin, child?.stdout, child?.stderr]) {
+			if (!canUnref(handle)) continue;
+			if (keep) handle.ref?.();
+			else handle.unref();
+		}
+	};
+	if (!keepAlive) hold(false);
+	return { promise, keepAlive: () => hold(true) };
+}
+
+/**
+ * Whether `handle` can stop keeping the process alive. Node's child process
+ * pipes are sockets, while Bun's are streams with an `unref` of their own.
+ */
+function canUnref(handle: unknown): handle is { ref?(): unknown; unref(): unknown } {
+	return typeof handle === "object" && handle !== null && "unref" in handle && typeof handle.unref === "function";
 }
 
 function isFresh(context: RefreshModelsContext): boolean {

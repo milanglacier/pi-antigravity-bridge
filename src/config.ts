@@ -26,6 +26,16 @@ export function geminiDir(env: Env = process.env): string {
 	return path.join(home || os.homedir(), ".gemini");
 }
 
+/** The directory where `agy` keeps its sign-in file and conversations. */
+export function agyDataDir(env: Env = process.env): string {
+	return path.join(geminiDir(env), "antigravity-cli");
+}
+
+/** Where the extension saves the latest signed-in answer of `agy models`. */
+export function savedSignInPath(): string {
+	return path.join(getAgentDir(), "antigravity-bridge", "sign-in.json");
+}
+
 /** Where the extension writes history files that a replayed conversation refers to. */
 export function replayDir(): string {
 	return path.join(getAgentDir(), "antigravity-bridge", "replay");

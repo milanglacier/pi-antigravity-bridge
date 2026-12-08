@@ -4,7 +4,7 @@ import type { Model, ModelThinkingLevel, ThinkingLevel, ThinkingLevelMap } from 
 import type { Env } from "./acp/binary.ts";
 import { AcpConnection } from "./acp/connection.ts";
 import { type AcpAvailableModel, type AcpConfigOption, type AcpSessionResult, type AcpTier, isRecord } from "./acp/protocol.ts";
-import { agyEnv, API_ID, BASE_URL, geminiDir, PROVIDER_ID } from "./config.ts";
+import { agyDataDir, agyEnv, API_ID, BASE_URL, PROVIDER_ID } from "./config.ts";
 
 export type AntigravityModel = Model<typeof API_ID>;
 
@@ -192,7 +192,7 @@ export async function probeModels(binary: string, env: Env, signal: AbortSignal)
 /** Delete the database files of a conversation that never held a turn. */
 export function removeConversationFiles(env: Env, sessionId: string): void {
 	if (!/^[A-Za-z0-9-]+$/u.test(sessionId)) return;
-	const dir = path.join(geminiDir(env), "antigravity-cli", "conversations");
+	const dir = path.join(agyDataDir(env), "conversations");
 	for (const suffix of [".db", ".db-wal", ".db-shm", ".db-journal"]) {
 		try {
 			fs.rmSync(path.join(dir, `${sessionId}${suffix}`), { force: true });

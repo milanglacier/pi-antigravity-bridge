@@ -27,8 +27,10 @@ function starts() {
 	return fake.events().filter((event) => event.type === "start");
 }
 
+const savedSignIn = path.join(fake.dir, "sign-in.json");
+
 async function stateWithFakeAgy(): Promise<ProviderState> {
-	const state = new ProviderState();
+	const state = new ProviderState(() => savedSignIn);
 	await state.loadProviderEnv({
 		env: async (name) => env()[name],
 		fileExists: async () => false,
@@ -86,4 +88,38 @@ test("deletes the conversation files of the probe session", async () => {
 	fs.writeFileSync(leftover, "");
 	await refresh(await stateWithFakeAgy(), undefined);
 	assert.ok(!fs.existsSync(leftover));
+});
+
+test("reports a signed-in agy from its sign-in file without starting agy", async () => {
+	const file = path.join(geminiDir, "antigravity-cli", "antigravity-oauth-token");
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, "");
+	try {
+		const before = starts().length;
+		assert.deepEqual(await (await stateWithFakeAgy()).signInStatus(), { signedIn: true });
+		assert.equal(starts().length, before);
+	} finally {
+		fs.rmSync(file);
+	}
+});
+
+test("a later Pi process reuses the saved sign-in without starting agy", async () => {
+	fs.rmSync(savedSignIn, { force: true });
+	assert.deepEqual(await (await stateWithFakeAgy()).signInStatus(), { signedIn: true });
+	const before = starts().length;
+	assert.deepEqual(await (await stateWithFakeAgy()).signInStatus(), { signedIn: true });
+	assert.equal(starts().length, before);
+});
+
+test("an old saved sign-in answers at once and is forgotten when agy asks to sign in", async () => {
+	const state = await stateWithFakeAgy();
+	fs.writeFileSync(savedSignIn, JSON.stringify({ binary: state.binary(), checkedAt: 0 }));
+	process.env.FAKE_AGY_SIGNED_OUT = "1";
+	try {
+		assert.deepEqual(await state.signInStatus(), { signedIn: true });
+		assert.ok(await waitFor(() => !fs.existsSync(savedSignIn)), "the saved sign-in was kept");
+		assert.equal((await state.signInStatus()).signedIn, false);
+	} finally {
+		delete process.env.FAKE_AGY_SIGNED_OUT;
+	}
 });
