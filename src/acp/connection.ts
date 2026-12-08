@@ -5,7 +5,9 @@ import {
 	type AcpInitializeResult,
 	type AcpPermissionRequest,
 	type AcpSessionNotification,
-	isRecord,
+	isAcpInitializeResult,
+	isAcpPermissionRequest,
+	isAcpSessionNotification,
 	type JsonRpcError,
 	type JsonRpcId,
 	type JsonRpcMessage,
@@ -117,10 +119,8 @@ export class AcpConnection {
 			},
 			{ timeoutMs: 30_000 },
 		).then((result) => {
-			if (!isRecord(result) || typeof result.protocolVersion !== "number") {
-				throw new Error("agy returned an invalid initialize result");
-			}
-			return result as unknown as AcpInitializeResult;
+			if (!isAcpInitializeResult(result)) throw new Error("agy returned an invalid initialize result");
+			return result;
 		});
 		this.initialized.catch(() => {
 			this.initialized = undefined;
@@ -174,8 +174,8 @@ export class AcpConnection {
 	private handleMessage(message: JsonRpcMessage): void {
 		if ("method" in message) {
 			if ("id" in message) void this.handleRequest(message.id, message.method, message.params);
-			else if (message.method === "session/update" && isRecord(message.params)) {
-				this.handlers.onSessionUpdate?.(message.params as unknown as AcpSessionNotification);
+			else if (message.method === "session/update" && isAcpSessionNotification(message.params)) {
+				this.handlers.onSessionUpdate?.(message.params);
 			}
 			return;
 		}
@@ -189,10 +189,10 @@ export class AcpConnection {
 	}
 
 	private async handleRequest(id: JsonRpcId, method: string, params: unknown): Promise<void> {
-		if (method === "session/request_permission" && isRecord(params) && this.handlers.onPermissionRequest) {
+		if (method === "session/request_permission" && isAcpPermissionRequest(params) && this.handlers.onPermissionRequest) {
 			let optionId: string | undefined;
 			try {
-				optionId = await this.handlers.onPermissionRequest(params as unknown as AcpPermissionRequest);
+				optionId = await this.handlers.onPermissionRequest(params);
 			} catch {
 				optionId = undefined;
 			}

@@ -12,6 +12,8 @@ import {
 	type AcpPromptResult,
 	type AcpSessionNotification,
 	type AcpSessionResult,
+	isAcpConfigOptionList,
+	isAcpSessionResult,
 	isRecord,
 } from "./acp/protocol.ts";
 import type { ModelSelection } from "./catalog.ts";
@@ -347,7 +349,7 @@ export class AgyRuntime {
 			this.scheduleIdle();
 			throw error;
 		}
-		const sessionResult: AcpSessionResult = isRecord(result) ? (result as AcpSessionResult) : {};
+		const sessionResult: AcpSessionResult = isAcpSessionResult(result) ? result : {};
 		const id = sessionResult.sessionId ?? (typeof params.sessionId === "string" && method === "session/resume" ? params.sessionId : undefined);
 		if (!id) throw new Error(`agy returned no session id for ${method}`);
 		const session = new AgySession(id, setup, { routeId, toolNames }, sessionResult);
@@ -429,8 +431,8 @@ export class AgyRuntime {
 				{ sessionId: session.id, configId, value },
 				{ signal, timeoutMs: 30_000 },
 			);
-			if (isRecord(result) && Array.isArray(result.configOptions)) {
-				session.configOptions = result.configOptions as AcpConfigOption[];
+			if (isRecord(result) && isAcpConfigOptionList(result.configOptions)) {
+				session.configOptions = result.configOptions;
 			}
 		};
 		const current = (id: string) => session.configOptions.find((option) => option.id === id)?.currentValue;

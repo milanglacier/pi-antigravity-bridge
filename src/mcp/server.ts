@@ -1,6 +1,5 @@
 import { randomBytes } from "node:crypto";
 import * as http from "node:http";
-import type { AddressInfo } from "node:net";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { CLIENT_NAME } from "../acp/connection.ts";
 import { isRecord } from "../acp/protocol.ts";
@@ -62,7 +61,9 @@ export class McpServer {
 		});
 		server.unref();
 		this.server = server;
-		this.port = (server.address() as AddressInfo).port;
+		const address = server.address();
+		if (address === null || typeof address === "string") throw new Error("The MCP server did not report a TCP port");
+		this.port = address.port;
 	}
 
 	/** Register a route and return the URL `agy` connects to. */

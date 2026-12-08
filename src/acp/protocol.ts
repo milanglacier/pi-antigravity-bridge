@@ -156,6 +156,108 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Is `record[key]`, when present, a string? */
+function optionalString(record: Record<string, unknown>, key: string): boolean {
+	const value = record[key];
+	return value === undefined || typeof value === "string";
+}
+
+/** An `initialize` result; this extension reads only the protocol version. */
+export function isAcpInitializeResult(value: unknown): value is AcpInitializeResult {
+	if (!isRecord(value) || typeof value.protocolVersion !== "number") return false;
+	const info = value.agentInfo;
+	if (info !== undefined && !(isRecord(info) && typeof info.name === "string" && typeof info.version === "string")) return false;
+	return value.agentCapabilities === undefined || isRecord(value.agentCapabilities);
+}
+
+/** A `session/update` notification whose fields are well formed. */
+export function isAcpSessionNotification(value: unknown): value is AcpSessionNotification {
+	return (
+		isRecord(value) &&
+		typeof value.sessionId === "string" &&
+		isRecord(value.update) &&
+		typeof value.update.sessionUpdate === "string"
+	);
+}
+
+function isAcpToolCall(value: unknown): value is AcpToolCallUpdate {
+	if (!isRecord(value) || typeof value.toolCallId !== "string") return false;
+	return optionalString(value, "name") && optionalString(value, "title") && optionalString(value, "kind") && optionalString(value, "status");
+}
+
+/** A `session/request_permission` request whose fields are well formed. */
+export function isAcpPermissionRequest(value: unknown): value is AcpPermissionRequest {
+	if (!isRecord(value) || typeof value.sessionId !== "string") return false;
+	if (value.toolCall !== undefined && !isAcpToolCall(value.toolCall)) return false;
+	return (
+		Array.isArray(value.options) &&
+		value.options.every(
+			(option) =>
+				isRecord(option) &&
+				typeof option.optionId === "string" &&
+				typeof option.name === "string" &&
+				optionalString(option, "kind"),
+		)
+	);
+}
+
+function isAcpAvailableModel(value: unknown): value is AcpAvailableModel {
+	return isRecord(value) && typeof value.modelId === "string" && typeof value.name === "string" && optionalString(value, "description");
+}
+
+function isAcpConfigOptionChoice(value: unknown): value is AcpConfigOptionChoice {
+	return isRecord(value) && typeof value.value === "string" && typeof value.name === "string" && optionalString(value, "description");
+}
+
+/** The `configOptions` of a session result or a `session/set_config_option` result. */
+export function isAcpConfigOptionList(value: unknown): value is AcpConfigOption[] {
+	return (
+		Array.isArray(value) &&
+		value.every(
+			(option) =>
+				isRecord(option) &&
+				typeof option.id === "string" &&
+				typeof option.name === "string" &&
+				typeof option.type === "string" &&
+				typeof option.currentValue === "string" &&
+				optionalString(option, "category") &&
+				(option.options === undefined || (Array.isArray(option.options) && option.options.every(isAcpConfigOptionChoice))),
+		)
+	);
+}
+
+function isAcpTier(value: unknown): value is AcpTier {
+	return isRecord(value) && typeof value.id === "string" && typeof value.name === "string" && optionalString(value, "upgradeUri");
+}
+
+function isSessionModels(value: unknown): value is AcpSessionResult["models"] {
+	if (value === undefined) return true;
+	if (!isRecord(value)) return false;
+	if (value.currentModelId !== undefined && typeof value.currentModelId !== "string") return false;
+	return (
+		value.availableModels === undefined ||
+		(Array.isArray(value.availableModels) && value.availableModels.every(isAcpAvailableModel))
+	);
+}
+
+function isSessionMeta(value: unknown): value is AcpSessionMeta {
+	if (value === undefined) return true;
+	if (!isRecord(value)) return false;
+	const antigravity = value.antigravity;
+	if (antigravity === undefined) return true;
+	if (!isRecord(antigravity)) return false;
+	return antigravity.tier === undefined || isAcpTier(antigravity.tier);
+}
+
+/** A `session/new`, `session/resume`, or `session/fork` result whose fields are well formed. */
+export function isAcpSessionResult(value: unknown): value is AcpSessionResult {
+	if (!isRecord(value)) return false;
+	if (value.sessionId !== undefined && typeof value.sessionId !== "string") return false;
+	if (!isSessionModels(value.models)) return false;
+	if (value.configOptions !== undefined && !isAcpConfigOptionList(value.configOptions)) return false;
+	return isSessionMeta(value._meta);
+}
+
 function isJsonRpcMessage(value: unknown): value is JsonRpcMessage {
 	return isRecord(value) && value.jsonrpc === "2.0";
 }

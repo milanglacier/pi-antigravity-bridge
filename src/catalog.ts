@@ -3,16 +3,17 @@ import * as path from "node:path";
 import type { Model, ModelThinkingLevel, ThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { Env } from "./acp/binary.ts";
 import { AcpConnection } from "./acp/connection.ts";
-import { type AcpAvailableModel, type AcpConfigOption, type AcpSessionResult, type AcpTier, isRecord } from "./acp/protocol.ts";
+import { type AcpAvailableModel, type AcpConfigOption, type AcpSessionResult, type AcpTier, isAcpSessionResult } from "./acp/protocol.ts";
 import { agyDataDir, agyEnv, API_ID, BASE_URL, PROVIDER_ID } from "./config.ts";
 
 export type AntigravityModel = Model<typeof API_ID>;
 
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type Effort = (typeof EFFORTS)[number];
+const EFFORT_VALUES: ReadonlySet<string> = new Set<string>(EFFORTS);
 
 function isEffort(value: string): value is Effort {
-	return (EFFORTS as readonly string[]).includes(value);
+	return EFFORT_VALUES.has(value);
 }
 
 /** Split a trailing effort suffix, as in `gemini-4-hydrogen-high`. */
@@ -176,8 +177,8 @@ export async function probeModels(binary: string, env: Env, signal: AbortSignal)
 	try {
 		await connection.initialize(signal);
 		const result = await connection.request("session/new", { cwd: process.cwd(), mcpServers: [] }, { signal, timeoutMs: 60_000 });
-		if (!isRecord(result) || typeof result.sessionId !== "string") throw new Error("agy returned no session");
-		const session = result as AcpSessionResult;
+		if (!isAcpSessionResult(result) || result.sessionId === undefined) throw new Error("agy returned no session");
+		const session: AcpSessionResult = result;
 		sessionId = session.sessionId;
 		await connection.request("session/close", { sessionId }, { timeoutMs: 5_000 }).catch(() => undefined);
 		const models = modelsFromSession(session.models?.availableModels, session.configOptions);
