@@ -110,14 +110,12 @@ export class TurnUsage {
 		return counts;
 	}
 
-	/** Set the shared cache share from this turn's cache reads, when every call's earlier context is known. */
+	/** Set the shared cache share from this turn's cache reads. */
 	private measureShare(totals: TokenCounts): void {
 		let before = 0;
-		for (const call of this.calls) {
-			// A call with unknown earlier context, such as the first one after a session is resumed, cannot be measured.
-			if (call.before === undefined) return;
-			before += call.before;
-		}
+		// A call with unknown earlier context, such as the first one after a session is resumed,
+		// counts its own context, which is larger only by the latest message and the reply.
+		for (const call of this.calls) before += call.before ?? call.context;
 		if (before > 0) this.share.value = Math.min(1, totals.cacheRead / before);
 	}
 }
