@@ -537,7 +537,8 @@ export class AgyRuntime {
 		const update = notification.update;
 		const turn = session?.turn;
 		if (update.sessionUpdate === "usage_update" && "used" in update && typeof update.used === "number" && session) {
-			if (turn && !turn.finished) turn.usage.call(update.used, session.usedTokens);
+			// A new session reports an empty context once; that is not a model call.
+			if (turn && !turn.finished && update.used > 0) turn.usage.addCall(update.used, session.usedTokens);
 			session.usedTokens = update.used;
 		}
 		if (!turn || turn.finished) return;

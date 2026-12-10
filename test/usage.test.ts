@@ -17,11 +17,11 @@ test("messages of a turn add up to agy's totals, and each one to its own context
 	const messages: TokenCounts[] = [];
 
 	// A model call that asks for two tools yields two messages.
-	usage.call(11157, 0);
+	usage.addCall(11157, 0);
 	messages.push(usage.toolCallCounts(), usage.toolCallCounts());
-	usage.call(11318, 11157);
+	usage.addCall(11318, 11157);
 	messages.push(usage.toolCallCounts());
-	usage.call(11415, 11318);
+	usage.addCall(11415, 11318);
 	usage.addResult({ inputTokens: 15453, cachedReadTokens: 18025, cachedWriteTokens: 0, outputTokens: 412, thoughtTokens: 238 });
 	messages.push(usage.finalCounts());
 
@@ -35,17 +35,17 @@ test("messages of a turn add up to agy's totals, and each one to its own context
 
 test("usage of a steered turn adds up every prompt request", () => {
 	const usage = new TurnUsage(new CacheShare());
-	usage.call(11222, 0);
+	usage.addCall(11222, 0);
 	const first = usage.toolCallCounts();
 	usage.addResult({ inputTokens: 10929, cachedReadTokens: 0, outputTokens: 293 });
-	usage.call(11481, 11222);
+	usage.addCall(11481, 11222);
 	const second = usage.toolCallCounts();
-	usage.call(11635, 11481);
+	usage.addCall(11635, 11481);
 	usage.addResult({ inputTokens: 4687, cachedReadTokens: 18173, outputTokens: 256 });
 	const last = usage.finalCounts();
 
 	const messages = [first, second, last];
 	assert.equal(total(last), 11635);
 	assert.equal(sum(messages, "input") + sum(messages, "cacheRead") + sum(messages, "output"), 11222 + 11481 + 11635);
-	assert.equal(sum(messages, "output"), 549);
+	assert.equal(sum(messages, "output"), 293 + 256);
 });

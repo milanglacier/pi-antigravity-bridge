@@ -162,11 +162,23 @@ function optionalString(record: Record<string, unknown>, key: string): boolean {
 	return value === undefined || typeof value === "string";
 }
 
+/** Is `record[key]`, when present, a number? */
+function optionalNumber(record: Record<string, unknown>, key: string): boolean {
+	const value = record[key];
+	return value === undefined || typeof value === "number";
+}
+
 /** The `usage` of a `session/prompt` result whose fields are well formed. */
 export function isAcpPromptUsage(value: unknown): value is AcpPromptUsage {
-	if (!isRecord(value)) return false;
-	const keys = ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"];
-	return keys.every((key) => value[key] === undefined || typeof value[key] === "number");
+	return (
+		isRecord(value) &&
+		optionalNumber(value, "inputTokens") &&
+		optionalNumber(value, "outputTokens") &&
+		optionalNumber(value, "cachedReadTokens") &&
+		optionalNumber(value, "cachedWriteTokens") &&
+		optionalNumber(value, "thoughtTokens") &&
+		optionalNumber(value, "totalTokens")
+	);
 }
 
 /** An `initialize` result; this extension reads only the protocol version. */

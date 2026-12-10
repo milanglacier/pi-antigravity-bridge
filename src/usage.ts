@@ -11,7 +11,8 @@ export interface TokenCounts {
 
 /**
  * The share of the earlier context that `agy` read from cache, as measured on
- * the latest finished turn. It starts at 0, the share of a new session.
+ * the latest finished turn. It starts at 0, because a new session has nothing
+ * in cache yet.
  */
 export class CacheShare {
 	value = 0;
@@ -39,13 +40,13 @@ function clamp(value: number, max: number): number {
  * and output counts only when a prompt request ends, added up over all of its
  * calls. Pi saves a message for each tool call before then. A tool call message
  * therefore gets an estimated split of its call's context, and the message that
- * ends the turn gets the exact totals minus those estimates, fitted to its own
- * context. The messages then add up to what `agy` reported, and each message's
+ * ends the turn gets the exact totals minus those estimates, capped so that its
+ * counts add up to its own context size. The messages then add up to what `agy` reported, and each message's
  * counts add up to its context size, which Pi reads as the context in use.
  */
 export class TurnUsage {
 	private readonly calls: ModelCall[] = [];
-	/** Calls whose context a message has already reported. */
+	/** How many calls, from the start, a message has already reported. */
 	private reportedCalls = 0;
 	private readonly reported = zero();
 	private totals?: TokenCounts;
@@ -56,7 +57,7 @@ export class TurnUsage {
 	}
 
 	/** Record a model call from a usage update. */
-	call(context: number, before: number | undefined): void {
+	addCall(context: number, before: number | undefined): void {
 		this.calls.push({ context, before });
 	}
 
@@ -79,6 +80,7 @@ export class TurnUsage {
 		const call = this.calls.at(-1);
 		if (!call || this.reportedCalls === this.calls.length) return zero();
 		this.reportedCalls = this.calls.length;
+		// Without the earlier context, the whole context is the most that can come from cache.
 		const cacheRead = clamp(Math.round(this.share.value * (call.before ?? call.context)), call.context);
 		const counts = { input: call.context - cacheRead, cacheRead, cacheWrite: 0, output: 0 };
 		this.reported.input += counts.input;
@@ -89,8 +91,9 @@ export class TurnUsage {
 	/** Counts for the message that ends the turn. */
 	finalCounts(): TokenCounts {
 		const totals = this.totals;
+		// agy sent no usage for this turn, so estimate this message the same way as a tool call message.
 		if (!totals) return this.toolCallCounts();
-		this.learn(totals);
+		this.measureShare(totals);
 		const rest = {
 			input: totals.input - this.reported.input,
 			cacheRead: totals.cacheRead - this.reported.cacheRead,
@@ -107,10 +110,11 @@ export class TurnUsage {
 		return counts;
 	}
 
-	private learn(totals: TokenCounts): void {
+	/** Set the shared cache share from this turn's cache reads, when every call's earlier context is known. */
+	private measureShare(totals: TokenCounts): void {
 		let before = 0;
 		for (const call of this.calls) {
-			// The first call after a session is resumed has no known earlier context.
+			// A call with unknown earlier context, such as the first one after a session is resumed, cannot be measured.
 			if (call.before === undefined) return;
 			before += call.before;
 		}
