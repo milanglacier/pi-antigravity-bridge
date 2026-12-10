@@ -39,6 +39,14 @@ export interface McpRoute {
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
 /**
+ * By default `agy` hides MCP tools behind its `call_mcp_tool` and expects the
+ * model to find them by reading schema files with `agy`'s own file tools,
+ * which the bridge turns off. This flag makes `agy` offer each tool to the
+ * model directly.
+ */
+const ALWAYS_LOAD_META = { "antigravity/alwaysLoad": true } as const;
+
+/**
  * A loopback MCP server (streamable HTTP transport, JSON responses only) that
  * serves Pi's tools to `agy`. Each `agy` session gets its own route with a
  * secret path, so sessions cannot see each other's tools or calls.
@@ -138,7 +146,7 @@ export class McpServer {
 				sendJson(res, { jsonrpc: "2.0", id, result: {} });
 				return;
 			case "tools/list":
-				sendJson(res, { jsonrpc: "2.0", id, result: { tools: route.tools() } });
+				sendJson(res, { jsonrpc: "2.0", id, result: { tools: route.tools().map((tool) => ({ ...tool, _meta: ALWAYS_LOAD_META })) } });
 				return;
 			case "tools/call": {
 				const name = typeof params.name === "string" ? params.name : "";
