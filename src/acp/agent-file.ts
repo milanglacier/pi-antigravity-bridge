@@ -5,19 +5,17 @@ import * as path from "node:path";
 export const MANAGED_AGENT_NAME = "pi-bridge";
 
 // No built-in tools, components, customizations, or MCP servers: the model
-// sees only Pi's tools, served through the extension's own MCP server. The
-// body stays empty so that `agy` keeps its own system prompt; Pi's
-// instructions travel in the prompts.
+// gets Pi's tools, served through the extension's own MCP server. `agy` still
+// adds `list_resources`, `read_resource`, and `manage_task` to any session
+// with an MCP server, and no agent setting removes them. The body stays empty
+// so that `agy` keeps its own system prompt; Pi's instructions travel in the
+// prompts.
 const MANAGED_AGENT_FILE = `---
 name: ${MANAGED_AGENT_NAME}
 description: Model-only agent for the Pi Antigravity bridge. Pi provides every tool.
 mainAgent: true
 subagent: false
 tools: []
-disabledTools:
-  - list_resources
-  - read_resource
-  - manage_task
 excludeDefaultComponents: true
 inheritCustomizations: false
 inheritMcp: false
