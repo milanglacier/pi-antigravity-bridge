@@ -13,6 +13,7 @@ import {
 	type AcpSessionNotification,
 	type AcpSessionResult,
 	isAcpConfigOptionList,
+	isAcpPromptUsage,
 	isAcpSessionResult,
 	isRecord,
 } from "./acp/protocol.ts";
@@ -23,6 +24,7 @@ import { limitToolResult } from "./mcp/limit.ts";
 import { mcpToolName, toMcpInputSchema } from "./mcp/schema.ts";
 import { MCP_SERVER_NAME, type McpCall, McpServer, type McpToolResult, modelToolName } from "./mcp/server.ts";
 import { sha256 } from "./text.ts";
+import { CacheShare, TurnUsage } from "./usage.ts";
 
 /** `agy` fails an MCP call after 180 s. A held call is given up a little before that. */
 export const HOLD_LIMIT_MS = 165_000;
@@ -78,6 +80,7 @@ class EventQueue<T> {
 /** One `session/prompt` and its steering prompts, until the model stops. */
 export class ActiveTurn {
 	readonly events = new EventQueue<TurnEvent>();
+	readonly usage: TurnUsage;
 	held?: HeldCall;
 	private latestPrompt = 0;
 	private isFinished = false;
@@ -86,6 +89,10 @@ export class ActiveTurn {
 	readonly done = new Promise<void>((resolve) => {
 		this.resolveDone = resolve;
 	});
+
+	constructor(share: CacheShare) {
+		this.usage = new TurnUsage(share);
+	}
 
 	get finished(): boolean {
 		return this.isFinished;
@@ -102,12 +109,14 @@ export class ActiveTurn {
 	/**
 	 * Follow a prompt request. A steering prompt sent while a turn runs makes
 	 * `agy` answer the earlier request with `end_turn` at once, so only the
-	 * newest request reports how the turn really ended.
+	 * newest request reports how the turn really ended. Each request reports
+	 * the usage of its own model calls.
 	 */
 	track(prompt: Promise<unknown>): void {
 		const id = ++this.latestPrompt;
 		prompt.then(
 			(result) => {
+				if (isRecord(result) && isAcpPromptUsage(result.usage)) this.usage.addResult(result.usage);
 				if (id !== this.latestPrompt) return;
 				const stopReason = isRecord(result) && typeof result.stopReason === "string" ? result.stopReason : "end_turn";
 				this.finish({ type: "end", result: { ...(isRecord(result) ? result : {}), stopReason } });
@@ -195,6 +204,7 @@ export class AgyRuntime {
 	private readonly current = new Map<string, AgySession>();
 	private idleTimer?: ReturnType<typeof setTimeout>;
 	private readonly options: RuntimeOptions;
+	private readonly cacheShare = new CacheShare();
 
 	constructor(options: RuntimeOptions) {
 		this.options = options;
@@ -447,7 +457,7 @@ export class AgyRuntime {
 	async prompt(session: AgySession, prompt: AcpContentBlock[], signal?: AbortSignal): Promise<ActiveTurn> {
 		const connection = await this.connect(signal);
 		this.clearIdle();
-		const turn = new ActiveTurn();
+		const turn = new ActiveTurn(this.cacheShare);
 		session.turn = turn;
 		turn.track(connection.request("session/prompt", { sessionId: session.id, prompt }));
 		return turn;
@@ -525,10 +535,11 @@ export class AgyRuntime {
 	private onSessionUpdate(notification: AcpSessionNotification): void {
 		const session = this.sessions.get(notification.sessionId);
 		const update = notification.update;
+		const turn = session?.turn;
 		if (update.sessionUpdate === "usage_update" && "used" in update && typeof update.used === "number" && session) {
+			if (turn && !turn.finished) turn.usage.call(update.used, session.usedTokens);
 			session.usedTokens = update.used;
 		}
-		const turn = session?.turn;
 		if (!turn || turn.finished) return;
 		const text =
 			"content" in update && isRecord(update.content) && typeof update.content.text === "string"

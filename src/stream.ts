@@ -34,6 +34,7 @@ import {
 	prefixHashes,
 	userEntry,
 } from "./transcript.ts";
+import type { TokenCounts } from "./usage.ts";
 
 export interface StreamDeps {
 	runtime: AgyRuntime;
@@ -258,14 +259,14 @@ class MessageWriter {
 		this.stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: this.output });
 	}
 
-	usage(session: AgySession, result?: AcpPromptResult): void {
+	usage(counts: TokenCounts): void {
 		const usage = this.output.usage;
-		usage.output = result?.usage?.outputTokens ?? 0;
-		if (result?.usage?.thoughtTokens !== undefined) usage.reasoning = result.usage.thoughtTokens;
-		usage.cacheRead = 0;
-		usage.input =
-			session.usedTokens !== undefined ? Math.max(0, session.usedTokens - usage.output) : (result?.usage?.inputTokens ?? 0);
-		usage.totalTokens = usage.input + usage.output;
+		usage.input = counts.input;
+		usage.cacheRead = counts.cacheRead;
+		usage.cacheWrite = counts.cacheWrite;
+		usage.output = counts.output;
+		if (counts.reasoning !== undefined) usage.reasoning = counts.reasoning;
+		usage.totalTokens = counts.input + counts.cacheRead + counts.cacheWrite + counts.output;
 		calculateCost(this.model, usage);
 	}
 
@@ -296,7 +297,6 @@ function toJsonObject(value: Record<string, unknown>): JsonObject {
 /** Read turn events into the message until the turn yields a tool call or ends. */
 async function consume(
 	writer: MessageWriter,
-	session: AgySession,
 	turn: ActiveTurn,
 	model: Model<Api>,
 	options: SimpleStreamOptions | undefined,
@@ -320,12 +320,12 @@ async function consume(
 			case "toolCall":
 				writer.flushText();
 				writer.toolCall(event.call.id, event.call.name, event.call.arguments);
-				writer.usage(session);
+				writer.usage(turn.usage.toolCallCounts());
 				return { reason: "toolUse" };
 			case "end": {
 				writer.flushText();
 				if (writer.noticeError) return { reason: "error", error: writer.noticeError };
-				writer.usage(session, event.result);
+				writer.usage(turn.usage.finalCounts());
 				return stopReasonFor(event.result);
 			}
 			case "error":
@@ -439,7 +439,7 @@ async function runBound(
 			session.instructionsHash = currentInstructionsHash;
 		}
 		writer.output.providerThinkingLevel = session.selection ? providerThinkingLevel(session.selection) : undefined;
-		const outcome = await consume(writer, session, turn, model, options);
+		const outcome = await consume(writer, turn, model, options);
 		if (outcome.reason === "toolUse" || outcome.reason === "stop" || outcome.reason === "length") {
 			tracker.record(writer.output.responseId ?? "", record(false));
 		} else {
@@ -488,7 +488,7 @@ async function runOneOff(
 		const block = instructionsBlock(agyInstructions(context.messages), prompt);
 		const turn = await startTurn(deps, session, model, options, replayPrompt(messages, prompt, block));
 		writer.output.providerThinkingLevel = session.selection ? providerThinkingLevel(session.selection) : undefined;
-		const outcome = await consume(writer, session, turn, model, options);
+		const outcome = await consume(writer, turn, model, options);
 		if (outcome.reason === "toolUse") return { reason: "error", error: "The model called a tool in a request without tools" };
 		return outcome;
 	} finally {
